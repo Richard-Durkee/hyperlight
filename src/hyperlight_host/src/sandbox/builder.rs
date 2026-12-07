@@ -194,7 +194,8 @@ impl SandboxBuilder {
 
         for region in mapped_memory_regions {
             // SAFETY: the caller of `mapped_memory_region` guaranteed each region
-            // stays valid and unmodified for the lifetime of this sandbox.
+            // meets the contract of `Sandbox::map_region` for the lifetime of
+            // this sandbox.
             unsafe { sandbox.map_region(&region)? };
         }
 
@@ -237,13 +238,14 @@ impl SandboxBuilder {
     /// Maps a region of host memory into the sandbox address space.
     ///
     /// The base address and length must meet platform alignment requirements
-    /// (typically page-aligned). The `region_type` field is ignored as guest
-    /// page table entries are not created.
+    /// (typically page-aligned). The region is mapped with
+    /// [`Sandbox::map_region`], which describes how snapshots and restores
+    /// treat read-only and writable regions.
     ///
     /// # Safety
     ///
-    /// The caller must ensure the host memory region remains valid and
-    /// unmodified for the lifetime of the sandbox this builder produces.
+    /// The caller must meet the safety contract of [`Sandbox::map_region`]
+    /// for the lifetime of the sandbox this builder produces.
     pub unsafe fn mapped_memory_region(mut self, region: MemoryRegion) -> Self {
         self.mapped_memory_regions.push(region);
         self

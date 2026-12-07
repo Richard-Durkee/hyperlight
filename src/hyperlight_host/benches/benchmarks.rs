@@ -860,6 +860,174 @@ fn shared_memory_benchmark(c: &mut Criterion) {
 }
 
 // ============================================================================
+// Benchmark Category: Guest Output
+// ============================================================================
+
+/// Moving `size` bytes of guest output to the host, either as the call
+/// result or written by the guest into a writable host mapping.
+fn guest_output_benchmark(c: &mut Criterion) {
+    use hyperlight_host::mem::memory_region::{MemoryRegion, MemoryRegionFlags, MemoryRegionType};
+    use hyperlight_host::mem::shared_mem::{HostSharedMemory, SharedMemory};
+
+    const MIB: usize = 1024 * 1024;
+    const GUEST_BASE: usize = 0x2_0000_0000;
+
+    fn sandbox(size: usize) -> Sandbox {
+        SandboxBuilder::from_file(simple_guest_as_pathbuf())
+            .guest_to_host_buffer_size(4 * MIB)
+            .guest_to_host_queue_size(256)
+            .guest_to_host_pool_pages((2 * size + 8 * MIB).div_ceil(PAGE_SIZE))
+            .scratch_size(4 * size + 32 * MIB)
+            .build()
+            .unwrap()
+    }
+
+    /// The steady-state mapped variants move no output through the transport
+    /// or the guest heap, so they use the default scratch and queues. The
+    /// per-task variants both use `sandbox(size)`, since restore zeroes
+    /// scratch and its size changes the restore cost.
+    fn mapped_sandbox() -> Sandbox {
+        SandboxBuilder::from_file(simple_guest_as_pathbuf())
+            .build()
+            .unwrap()
+    }
+
+    fn output_region(size: usize) -> (HostSharedMemory, MemoryRegion) {
+        let (host, guest) = ExclusiveSharedMemory::new(size).unwrap().build();
+        let region = MemoryRegion {
+            host_region: guest.host_region_base()..guest.host_region_end(),
+            guest_region: GUEST_BASE..GUEST_BASE + guest.mem_size(),
+            flags: MemoryRegionFlags::READ | MemoryRegionFlags::WRITE,
+            region_type: MemoryRegionType::Heap,
+        };
+        (host, region)
+    }
+
+    let mut group = c.benchmark_group("guest_output");
+    group.sample_size(20);
+
+    for size in [MIB, 16 * MIB, 64 * MIB] {
+        let name = format!("{}MiB", size / MIB);
+        group.throughput(Throughput::Bytes(size as u64));
+
+        // The guest allocates, zeroes and fills a heap Vec of the output, and
+        // returns only its length. This is the guest-side work of the
+        // call-result variants. The mapped variants skip the allocation.
+        group.bench_function(BenchmarkId::new("guest_build_only", &name), |b| {
+            let mut sbox = sandbox(size);
+            let call = |sbox: &mut Sandbox| {
+                sbox.call::<u64>("BuildPattern", (size as u64, 1u32))
+                    .unwrap()
+            };
+            warm_up(|| call(&mut sbox));
+            b.iter(|| call(&mut sbox));
+        });
+
+        group.bench_function(BenchmarkId::new("return_vec_u8", &name), |b| {
+            let mut sbox = sandbox(size);
+            let call = |sbox: &mut Sandbox| {
+                sbox.call::<Vec<u8>>("ReturnPattern", (size as u64, 1u32))
+                    .unwrap()
+            };
+            warm_up(|| call(&mut sbox));
+            b.iter(|| call(&mut sbox));
+        });
+
+        group.bench_function(BenchmarkId::new("return_byte_chunks", &name), |b| {
+            let mut sbox = sandbox(size);
+            let call = |sbox: &mut Sandbox| {
+                sbox.call::<Vec<Bytes>>("ReturnPatternChunks", (size as u64, 1u32))
+                    .unwrap()
+            };
+            warm_up(|| call(&mut sbox));
+            b.iter(|| call(&mut sbox));
+        });
+
+        // The region stays mapped, so this is the steady state of a guest
+        // that writes each output into the same host buffer.
+        group.bench_function(BenchmarkId::new("mapped_region", &name), |b| {
+            // Declared before the sandbox, so the memory outlives the mapping.
+            let (_mem, region) = output_region(size);
+            let mut sbox = mapped_sandbox();
+            // SAFETY: `_mem` outlives the sandbox.
+            unsafe { sbox.map_region(&region).unwrap() };
+            sbox.call::<u64>("FillMappedBuffer", (GUEST_BASE as u64, size as u64, 1u32))
+                .unwrap();
+            let call = |sbox: &mut Sandbox| {
+                sbox.call::<u64>(
+                    "FillMappedBufferNoMap",
+                    (GUEST_BASE as u64, size as u64, 2u32),
+                )
+                .unwrap()
+            };
+            warm_up(|| call(&mut sbox));
+            b.iter(|| call(&mut sbox));
+        });
+
+        // As `mapped_region`, with the host copying the output into an owned
+        // buffer, which is what a call result gives it.
+        group.bench_function(BenchmarkId::new("mapped_region_copy_out", &name), |b| {
+            // Declared before the sandbox, so the memory outlives the mapping.
+            let (mem, region) = output_region(size);
+            let mut sbox = mapped_sandbox();
+            // SAFETY: `mem` outlives the sandbox.
+            unsafe { sbox.map_region(&region).unwrap() };
+            sbox.call::<u64>("FillMappedBuffer", (GUEST_BASE as u64, size as u64, 1u32))
+                .unwrap();
+            let mut out = vec![0u8; size];
+            let mut call = |sbox: &mut Sandbox| {
+                sbox.call::<u64>(
+                    "FillMappedBufferNoMap",
+                    (GUEST_BASE as u64, size as u64, 2u32),
+                )
+                .unwrap();
+                mem.copy_to_slice(&mut out, 0).unwrap();
+            };
+            warm_up(|| call(&mut sbox));
+            b.iter(|| call(&mut sbox));
+        });
+
+        // Per task: map a fresh output buffer, let the guest map and fill
+        // it, then restore, which removes the mapping.
+        group.bench_function(BenchmarkId::new("mapped_region_per_task", &name), |b| {
+            // Declared before the sandbox, so the memory outlives the mapping.
+            let (mem, region) = output_region(size);
+            let mut sbox = sandbox(size);
+            let snapshot = sbox.snapshot().unwrap();
+            let task = |sbox: &mut Sandbox| {
+                // SAFETY: `mem` outlives the sandbox.
+                unsafe { sbox.map_region(&region).unwrap() };
+                sbox.call::<u64>("FillMappedBuffer", (GUEST_BASE as u64, size as u64, 1u32))
+                    .unwrap();
+                sbox.restore(snapshot.clone()).unwrap();
+                let mut out = vec![0u8; size];
+                mem.copy_to_slice(&mut out, 0).unwrap();
+                out
+            };
+            warm_up(|| task(&mut sbox));
+            b.iter(|| task(&mut sbox));
+        });
+
+        // The call-result equivalent of `mapped_region_per_task`.
+        group.bench_function(BenchmarkId::new("return_vec_u8_per_task", &name), |b| {
+            let mut sbox = sandbox(size);
+            let snapshot = sbox.snapshot().unwrap();
+            let task = |sbox: &mut Sandbox| {
+                let out = sbox
+                    .call::<Vec<u8>>("ReturnPattern", (size as u64, 1u32))
+                    .unwrap();
+                sbox.restore(snapshot.clone()).unwrap();
+                out
+            };
+            warm_up(|| task(&mut sbox));
+            b.iter(|| task(&mut sbox));
+        });
+    }
+
+    group.finish();
+}
+
+// ============================================================================
 // Benchmark Category: Snapshot Files
 // ============================================================================
 
@@ -999,6 +1167,7 @@ criterion_group! {
         function_call_codec_benchmark,
         sample_workloads_benchmark,
         shared_memory_benchmark,
+        guest_output_benchmark,
         snapshot_file_benchmark
 }
 criterion_main!(benches);

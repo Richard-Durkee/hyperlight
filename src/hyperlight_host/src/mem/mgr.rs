@@ -20,9 +20,9 @@ use super::shared_mem::{ExclusiveSharedMemory, GuestSharedMemory, HostSharedMemo
 use super::virtq::{self, G2hConsumer, H2gConsumer, VirtqSnapshot};
 use crate::hypervisor::regs::CommonSpecialRegisters;
 use crate::hypervisor::virtual_machine::ScratchReset;
-use crate::mem::memory_region::MemoryRegion;
 #[cfg(crashdump)]
-use crate::mem::memory_region::{CrashDumpRegion, MemoryRegionFlags, MemoryRegionType};
+use crate::mem::memory_region::{CrashDumpRegion, MemoryRegionType};
+use crate::mem::memory_region::{MemoryRegion, MemoryRegionFlags};
 use crate::sandbox::snapshot::{NextAction, Snapshot, SnapshotMemoryBacking};
 use crate::{HyperlightError, Result, new_error};
 
@@ -145,6 +145,22 @@ impl<'a> GuestPhysicalMemoryView<'a> {
         self.snapshot
     }
 
+    /// Whether `[gpa, gpa + len)` overlaps a writable dynamic region.
+    ///
+    /// Snapshots do not capture these regions. Their contents belong to the
+    /// host, so a capture drops guest mappings of them instead of copying.
+    pub(crate) fn is_host_owned(&self, gpa: u64, len: u64) -> bool {
+        // Saturate rather than treat an overflowing range as host owned, so a
+        // corrupt leaf near the top of the address space still reaches
+        // `resolve` and is reported instead of silently dropped.
+        let end = gpa.saturating_add(len);
+        self.dynamic.iter().any(|region| {
+            region.flags.contains(MemoryRegionFlags::WRITE)
+                && (region.guest_region.start as u64) < end
+                && gpa < region.guest_region.end as u64
+        })
+    }
+
     pub(crate) fn resolve(&self, gpa: u64, len: usize) -> Option<GuestBacking> {
         let end = gpa.checked_add(u64::try_from(len).ok()?)?;
         let scratch_start =
@@ -220,8 +236,10 @@ impl<'a> GuestPhysicalMemoryView<'a> {
                     .checked_add(offset)
                     .ok_or_else(|| new_error!("dynamic memory host address overflows"))?;
                 // SAFETY: Dynamic regions come from `Sandbox::map_region`, whose
-                // contract keeps them valid and unmodified for the sandbox's
-                // lifetime. The checks above bound this read.
+                // contract keeps them valid for the sandbox's lifetime. The
+                // contract also forbids host access to a writable region while
+                // a guest call, snapshot or restore runs, and the guest is
+                // stopped while this reads. The checks above bound this read.
                 unsafe {
                     std::ptr::copy(
                         source_start as *const u8,

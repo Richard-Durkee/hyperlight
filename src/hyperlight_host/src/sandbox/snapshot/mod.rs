@@ -737,7 +737,8 @@ impl Snapshot {
     /// `layout` is the sandbox's own: the live page tables and scratch are
     /// read with it. The snapshot's page tables are built for
     /// `scratch_size`, which can differ from the sandbox's own. A larger
-    /// scratch window must not cover a guest mapping or a snapshot layer.
+    /// scratch window must not cover a guest mapping or a snapshot layer,
+    /// except a mapping of a writable host region, which the capture drops.
     /// Page-table and snapshot sizes do not affect transport geometry.
     /// `root_pt_gpas` must be distinct.
     #[instrument(err(Debug), skip_all, parent = Span::current(), level= "Trace")]
@@ -807,8 +808,15 @@ impl Snapshot {
                     && mapping.virt_base < grown_band.end
                     && grown_band.start < mapping.virt_base.saturating_add(mapping.len)
                 {
-                    for_each_mapping_page(mapping, |_, virt_gva, _| {
-                        if grown_band.contains(&virt_gva) && !skip_virt(virt_gva, scratch_gva) {
+                    for_each_mapping_page(mapping, |source_gpa, virt_gva, kind| {
+                        // The capture drops pages of writable host mappings, so
+                        // scratch can grow over them.
+                        let host_owned = !matches!(kind, MappingKind::ZeroInit(_))
+                            && memory_view.is_host_owned(source_gpa, PAGE_SIZE as u64);
+                        if grown_band.contains(&virt_gva)
+                            && !skip_virt(virt_gva, scratch_gva)
+                            && !host_owned
+                        {
                             return Err(crate::new_error!(
                                 "a scratch size of {scratch_size} would map scratch over the guest mapping at {virt_gva:#x}"
                             ));
@@ -816,7 +824,10 @@ impl Snapshot {
                         Ok(())
                     })?;
                 }
-                if validate_mapping(mapping)? && !mapping_has_skipped_pages(mapping, scratch_gva)? {
+                if validate_mapping(mapping)?
+                    && !mapping_has_skipped_pages(mapping, scratch_gva)?
+                    && !memory_view.is_host_owned(mapping.phys_base, mapping.len)
+                {
                     if matches!(mapping.kind, MappingKind::ZeroInit(_)) {
                         continue;
                     }
@@ -833,7 +844,9 @@ impl Snapshot {
                     }
                 }
                 for_each_mapping_page(mapping, |source_gpa, virt_gva, kind| {
-                    if skip_virt(virt_gva, scratch_gva) || matches!(kind, MappingKind::ZeroInit(_))
+                    if skip_virt(virt_gva, scratch_gva)
+                        || matches!(kind, MappingKind::ZeroInit(_))
+                        || memory_view.is_host_owned(source_gpa, PAGE_SIZE as u64)
                     {
                         return Ok(());
                     }
@@ -932,6 +945,15 @@ impl Snapshot {
                             // self-map; both are re-mapped
                             // freshly by `map_specials`.
                             if skip_virt(virt_gva, scratch_gva) {
+                                flush_mapping(&mut pending_mapping);
+                                return Ok(());
+                            }
+                            // Pages of writable host mappings are host
+                            // owned. The capture leaves them unmapped
+                            // rather than copying them.
+                            if !matches!(kind, MappingKind::ZeroInit(_))
+                                && memory_view.is_host_owned(source_gpa, PAGE_SIZE as u64)
+                            {
                                 flush_mapping(&mut pending_mapping);
                                 return Ok(());
                             }

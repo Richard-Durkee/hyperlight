@@ -35,14 +35,14 @@ use crate::hypervisor::InterruptHandle;
 use crate::hypervisor::hyperlight_vm::{DispatchGuestCallError, RunVmError};
 use crate::hypervisor::hyperlight_vm::{HyperlightVm, HyperlightVmError};
 use crate::hypervisor::virtual_machine::get_available_hypervisor;
-use crate::mem::memory_region::{MemoryRegion, MemoryRegionFlags};
+use crate::mem::memory_region::{MemoryRegion, MemoryRegionFlags, MemoryRegionType};
 use crate::mem::mgr::SandboxMemoryManager;
 use crate::mem::shared_mem::{HostSharedMemory, SharedMemory as _};
 use crate::metrics::{
     METRIC_GUEST_ERROR, METRIC_GUEST_ERROR_LABEL_CODE, maybe_time_and_emit_guest_call,
 };
 use crate::sandbox::snapshot::SnapshotMemoryBacking;
-use crate::{HyperlightError, Result, log_then_return};
+use crate::{HyperlightError, Result};
 
 /// The lifecycle state of a [`Sandbox`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -482,7 +482,9 @@ impl Sandbox {
     /// copied into the snapshot only for pages the guest has mapped into its page
     /// tables. Capture then removes these regions from this sandbox. Pages the
     /// guest has not mapped are lost, and their guest physical addresses can be
-    /// reused by later snapshots.
+    /// reused by later snapshots. Writable regions from [`Self::map_region`] are
+    /// the exception: capture copies none of their pages and leaves the guest's
+    /// mappings of them unmapped.
     ///
     /// The returned snapshot can be applied to any
     /// [`Sandbox`] whose registered host functions are a
@@ -1166,12 +1168,50 @@ impl Sandbox {
     /// Maps a region of host memory into the sandbox address space.
     ///
     /// The base address and length must meet platform alignment requirements
-    /// (typically page-aligned). The `region_type` field is ignored as guest
-    /// page table entries are not created.
+    /// (typically page-aligned). The host does not create guest page table
+    /// entries for the region. The guest maps the pages itself.
     ///
-    /// [`Self::snapshot`] copies only the pages of this region that the guest has
-    /// mapped into its page tables, then removes the region. Pages the guest has
-    /// not mapped are lost.
+    /// The region stays mapped until the next [`Self::snapshot`] or
+    /// [`Self::restore`], which both remove it.
+    ///
+    /// Use a guest physical address well above the sandbox's memory, such as
+    /// `0x2_0000_0000`. A snapshot can place a new snapshot layer right after
+    /// the existing ones, so a region mapped just past them may overlap that
+    /// layer when it is mapped again after the snapshot.
+    ///
+    /// ## Read-only regions
+    ///
+    /// [`Self::snapshot`] copies only the pages of a read-only region that the
+    /// guest has mapped into its page tables, then removes the region. Pages
+    /// the guest has not mapped are lost.
+    ///
+    /// ## Writable regions
+    ///
+    /// A region with
+    /// [`MemoryRegionFlags::WRITE`](crate::mem::memory_region::MemoryRegionFlags::WRITE)
+    /// is host owned. Guest writes go straight to the host memory, so the host
+    /// can read them after a call returns without a copy through the call
+    /// result. Its `region_type` must not be
+    /// [`MemoryRegionType::MappedFile`](crate::mem::memory_region::MemoryRegionType::MappedFile)
+    /// or
+    /// [`MemoryRegionType::Snapshot`](crate::mem::memory_region::MemoryRegionType::Snapshot),
+    /// which WHP maps read-only. On WHP, a region of any other type is mapped
+    /// through the surrogate as sandbox memory, which sets the first and last
+    /// pages of the backing file mapping to `PAGE_NOACCESS`, so keep the
+    /// region clear of them.
+    ///
+    /// Snapshots never capture a writable region. [`Self::snapshot`] removes
+    /// it like any other region, and the captured page tables leave the
+    /// guest's mappings of it unmapped. A guest access to those addresses
+    /// after the capture, or after restoring a snapshot taken while the region
+    /// was mapped, faults, unless a larger scratch size in
+    /// [`Self::snapshot_with_options`] maps scratch over them, in which case
+    /// the access reaches scratch. [`Self::restore`] removes the region and
+    /// never writes to it, so its contents are whatever the guest last wrote.
+    /// Map the region again after a snapshot or restore to keep using it.
+    /// The deprecated `call_guest_function_by_name` takes a snapshot before
+    /// the call, which removes the region, so writable regions can't be used
+    /// through it.
     ///
     /// ## Poisoned Sandbox
     ///
@@ -1180,16 +1220,27 @@ impl Sandbox {
     ///
     /// # Safety
     ///
-    /// The caller must ensure the host memory region remains valid and unmodified
-    /// for the lifetime of `self`.
+    /// The caller must ensure the host memory region remains valid for the
+    /// lifetime of `self`. A read-only region must stay unmodified for that
+    /// time. The host must not read or write a writable region while guest
+    /// code runs (a guest call or a progress turn), or while [`Self::snapshot`]
+    /// or [`Self::restore`] is in progress, since the
+    /// guest may write it and a snapshot may walk guest page tables placed in
+    /// it. Between those operations the host may read and write it. Its
+    /// contents are untrusted guest data.
     #[instrument(err(Debug), skip(self, rgn), parent = Span::current())]
     pub unsafe fn map_region(&mut self, rgn: &MemoryRegion) -> Result<()> {
         self.check_ready()?;
-        if rgn.flags.contains(MemoryRegionFlags::WRITE) {
-            // TODO: Implement support for writable mappings, which
-            // need to be registered with the memory manager so that
-            // writes can be rolled back when necessary.
-            log_then_return!("TODO: Writable mappings not yet supported");
+        if rgn.flags.contains(MemoryRegionFlags::WRITE)
+            && matches!(
+                rgn.region_type,
+                MemoryRegionType::MappedFile | MemoryRegionType::Snapshot
+            )
+        {
+            return Err(HyperlightError::Error(format!(
+                "map_region: a writable region cannot have type {:?}",
+                rgn.region_type
+            )));
         }
 
         // Map first so overlaps are rejected before resetting the snapshot
@@ -1661,7 +1712,9 @@ mod tests {
     #[cfg(not(gdb))]
     use crate::hypervisor::hyperlight_vm::test_support::VmOperation;
     use crate::mem::memory_region::{MemoryRegion, MemoryRegionFlags, MemoryRegionType};
-    use crate::mem::shared_mem::{ExclusiveSharedMemory, GuestSharedMemory, SharedMemory as _};
+    use crate::mem::shared_mem::{
+        ExclusiveSharedMemory, GuestSharedMemory, HostSharedMemory, SharedMemory as _,
+    };
     use crate::sandbox::SandboxConfiguration;
     use crate::sandbox::snapshot::{Snapshot, SnapshotOptions};
     use crate::{
@@ -5658,6 +5711,259 @@ mod tests {
             format!("{err:?}").contains("verlap"),
             "Expected overlap error for scratch region, got: {err:?}"
         );
+    }
+
+    /// Returns `len` zeroed, page-aligned bytes as a writable region at
+    /// `guest_base`, and the host's view of them.
+    fn writable_region(len: usize, guest_base: usize) -> (HostSharedMemory, MemoryRegion) {
+        let len = len.next_multiple_of(page_size::get());
+        let (host, guest) = ExclusiveSharedMemory::new(len).unwrap().build();
+        let region = region_for_memory(
+            &guest,
+            guest_base,
+            MemoryRegionFlags::READ | MemoryRegionFlags::WRITE,
+        );
+        // The host view keeps the backing mapping alive.
+        drop(guest);
+        (host, region)
+    }
+
+    /// The bytes `FillMappedBuffer` writes for `seed`.
+    fn guest_pattern(len: usize, seed: u8) -> Vec<u8> {
+        (0..len).map(|i| (i as u8).wrapping_add(seed)).collect()
+    }
+
+    fn host_bytes(host: &HostSharedMemory) -> Vec<u8> {
+        let mut bytes = vec![0; host.mem_size()];
+        host.copy_to_slice(&mut bytes, 0).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn map_region_writable_guest_writes_reach_host() {
+        let guest_base = 0x200000000_usize;
+        let (mut host, region) = writable_region(3 * page_size::get(), guest_base);
+        // Declared before the sandbox, so the memory outlives the mapping.
+        let mut sbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+            .build()
+            .unwrap();
+        let len = host.mem_size();
+        // SAFETY: `host` keeps the memory alive until the sandbox drops.
+        unsafe { sbox.map_region(&region).unwrap() };
+
+        let written = sbox
+            .call::<u64>("FillMappedBuffer", (guest_base as u64, len as u64, 7u32))
+            .unwrap();
+        assert_eq!(written, len as u64);
+        assert_eq!(host_bytes(&host), guest_pattern(len, 7));
+
+        // The mapping stays live across calls.
+        sbox.call::<u64>(
+            "FillMappedBufferNoMap",
+            (guest_base as u64, len as u64, 9u32),
+        )
+        .unwrap();
+        assert_eq!(host_bytes(&host), guest_pattern(len, 9));
+
+        // The guest also reads what the host wrote.
+        host.fill(0x5a, 0, len).unwrap();
+        let page = hyperlight_common::vmem::PAGE_SIZE;
+        let read = sbox
+            .call::<Vec<u8>>(
+                "ReadMappedBuffer",
+                ((guest_base + len - page) as u64, page as u64, false),
+            )
+            .unwrap();
+        assert_eq!(read, vec![0x5a; page]);
+    }
+
+    /// A snapshot does not copy a writable region or keep the guest's
+    /// mappings of it. Restore removes the region and leaves its memory as
+    /// the guest last wrote it.
+    #[test]
+    fn snapshot_and_restore_leave_writable_region_to_host() {
+        let guest_base = 0x200000000_usize;
+        let (host, region) = writable_region(4 << 20, guest_base);
+        // Declared before the sandbox, so the memory outlives the mapping.
+        let mut sbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+            .build()
+            .unwrap();
+        let before = sbox.snapshot().unwrap();
+        let len = host.mem_size();
+
+        // SAFETY: `host` keeps the memory alive until the sandbox drops.
+        unsafe { sbox.map_region(&region).unwrap() };
+        sbox.call::<u64>("FillMappedBuffer", (guest_base as u64, len as u64, 1u32))
+            .unwrap();
+        assert!(sbox.call::<bool>("CheckMapped", guest_base as u64).unwrap());
+
+        let during = sbox.snapshot().unwrap();
+        assert_eq!(sbox.vm.get_mapped_regions().count(), 0);
+        // The capture copies only the pages the call dirtied, not the region.
+        #[cfg(not(unshared_snapshot_mem))]
+        {
+            let new_bytes: u64 = during
+                .snapshot_memory()
+                .layers()
+                .iter()
+                .filter(|layer| {
+                    !before
+                        .snapshot_memory()
+                        .layers()
+                        .iter()
+                        .any(|kept| Arc::ptr_eq(kept, layer))
+                })
+                .map(|layer| layer.gpa_range().end - layer.gpa_range().start)
+                .sum();
+            assert!(new_bytes < len as u64 / 4, "captured {new_bytes} bytes");
+        }
+        assert!(!sbox.call::<bool>("CheckMapped", guest_base as u64).unwrap());
+        assert_eq!(host_bytes(&host), guest_pattern(len, 1));
+
+        sbox.restore(during.clone()).unwrap();
+        assert!(!sbox.call::<bool>("CheckMapped", guest_base as u64).unwrap());
+
+        // Map it again, write, and restore to a snapshot from before the
+        // mapping. Restore removes the region and does not roll it back.
+        // SAFETY: as above.
+        unsafe { sbox.map_region(&region).unwrap() };
+        sbox.call::<u64>("FillMappedBuffer", (guest_base as u64, len as u64, 2u32))
+            .unwrap();
+        sbox.restore(before).unwrap();
+        assert_eq!(sbox.vm.get_mapped_regions().count(), 0);
+        assert!(!sbox.call::<bool>("CheckMapped", guest_base as u64).unwrap());
+        assert_eq!(host_bytes(&host), guest_pattern(len, 2));
+
+        // Restoring the snapshot taken while it was mapped also leaves it.
+        sbox.restore(during).unwrap();
+        assert!(!sbox.call::<bool>("CheckMapped", guest_base as u64).unwrap());
+        assert_eq!(host_bytes(&host), guest_pattern(len, 2));
+    }
+
+    /// A capture still folds in a read-only region mapped next to a
+    /// writable one.
+    #[test]
+    fn snapshot_keeps_read_only_region_next_to_writable_one() {
+        let ro_base = 0x200000000_usize;
+        let ro_mem = allocate_guest_memory();
+        let ro_region = region_for_memory(&ro_mem, ro_base, MemoryRegionFlags::READ);
+        let rw_base = ro_base + ro_mem.mem_size();
+        let (host, rw_region) = writable_region(page_size::get(), rw_base);
+        // Declared before the sandbox, so the memory outlives the mapping.
+        let mut sbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+            .build()
+            .unwrap();
+        let rw_len = host.mem_size();
+
+        // SAFETY: `ro_mem` and `host` outlive both mappings.
+        unsafe {
+            sbox.map_region(&ro_region).unwrap();
+            sbox.map_region(&rw_region).unwrap();
+        }
+        // One guest mapping of one kind spans both regions, so the capture
+        // splits a single leaf run.
+        let total = (ro_mem.mem_size() + rw_len) as u64;
+        assert!(
+            sbox.call::<bool>("MapBuffer", (ro_base as u64, total))
+                .unwrap()
+        );
+        let page = hyperlight_common::vmem::PAGE_SIZE as u64;
+        let ro_read = sbox
+            .call::<Vec<u8>>("ReadMappedBuffer", (ro_base as u64, page, false))
+            .unwrap();
+        sbox.call::<u64>(
+            "FillMappedBufferNoMap",
+            (rw_base as u64, rw_len as u64, 3u32),
+        )
+        .unwrap();
+
+        let snapshot = sbox.snapshot().unwrap();
+        sbox.restore(snapshot).unwrap();
+
+        assert!(sbox.call::<bool>("CheckMapped", ro_base as u64).unwrap());
+        assert!(!sbox.call::<bool>("CheckMapped", rw_base as u64).unwrap());
+        let read = sbox
+            .call::<Vec<u8>>("ReadMappedBuffer", (ro_base as u64, page, false))
+            .unwrap();
+        assert_eq!(read, ro_read);
+        assert_eq!(host_bytes(&host), guest_pattern(rw_len, 3));
+    }
+
+    /// Growing scratch over a guest mapping of a writable region succeeds,
+    /// since the capture drops that mapping.
+    #[test]
+    fn larger_scratch_capture_grows_over_writable_mapping() {
+        let small = 4 << 20;
+        let large = 8 << 20;
+        let gpa = 0x200000000_usize;
+        let (host, region) = writable_region(page_size::get(), gpa);
+        // Declared before the sandbox, so the memory outlives the mapping.
+        let mut sbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+            .scratch_size(small)
+            .build()
+            .unwrap();
+        let len = host.mem_size() as u64;
+        // SAFETY: `host` outlives the mapping.
+        unsafe { sbox.map_region(&region).unwrap() };
+        let gva = hyperlight_common::layout::scratch_base_gva(small) - len;
+        assert!(gva >= hyperlight_common::layout::scratch_base_gva(large));
+        assert!(
+            sbox.call::<bool>("MapBufferAt", (gva, gpa as u64, len))
+                .unwrap()
+        );
+        assert_eq!(sbox.call::<u64>("MappedPhys", gva).unwrap(), gpa as u64);
+
+        sbox.snapshot_with_options(&scratch(large)).unwrap();
+
+        // The grown scratch map now covers `gva`, so it is mapped, but not to
+        // the writable region.
+        assert_ne!(sbox.call::<u64>("MappedPhys", gva).unwrap(), gpa as u64);
+        assert_eq!(sbox.mem_mgr.scratch_mem.mem_size(), large);
+        assert_eq!(sbox.vm.get_mapped_regions().count(), 0);
+        assert_eq!(sbox.call::<i32>("GetStatic", ()).unwrap(), 0);
+    }
+
+    #[test]
+    fn map_region_rejects_writable_overlaps() {
+        let guest_base = 0x200000000_usize;
+        let ps = page_size::get();
+        let (_host, region) = writable_region(2 * ps, guest_base);
+        // Declared before the sandbox, so the memory outlives the mapping.
+        let mut sbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+            .build()
+            .unwrap();
+        // SAFETY: `_host` outlives the mapping.
+        unsafe { sbox.map_region(&region).unwrap() };
+
+        let scratch_addr = hyperlight_common::layout::scratch_base_gpa(
+            crate::sandbox::SandboxConfiguration::DEFAULT_SCRATCH_SIZE,
+        ) as usize;
+        for base in [
+            guest_base,
+            guest_base + ps,
+            guest_base - ps,
+            crate::mem::layout::SandboxMemoryLayout::BASE_ADDRESS,
+            scratch_addr,
+        ] {
+            let (_other, overlapping) = writable_region(2 * ps, base);
+            let err = unsafe { sbox.map_region(&overlapping) }.unwrap_err();
+            assert!(
+                format!("{err:?}").contains("verlap"),
+                "Expected overlap error at {base:#x}, got: {err:?}"
+            );
+        }
+        // Types that WHP maps read-only are rejected for writable regions.
+        for region_type in [MemoryRegionType::MappedFile, MemoryRegionType::Snapshot] {
+            let (_other, mut region) = writable_region(ps, guest_base + 4 * ps);
+            region.region_type = region_type;
+            let err = unsafe { sbox.map_region(&region) }.unwrap_err();
+            assert!(
+                format!("{err:?}").contains("writable region cannot have type"),
+                "got: {err:?}"
+            );
+        }
+        // A rejected mapping leaves the first one in place.
+        assert_eq!(sbox.vm.get_mapped_regions().count(), 1);
     }
 
     #[cfg(target_arch = "x86_64")]

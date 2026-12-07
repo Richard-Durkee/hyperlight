@@ -1361,6 +1361,14 @@ fn check_mapped_buffer(base: u64) -> bool {
         .is_some()
 }
 
+/// The guest physical address `gva` maps to, or `u64::MAX` if unmapped.
+#[guest_function("MappedPhys")]
+fn mapped_phys(gva: u64) -> u64 {
+    hyperlight_guest_bin::paging::virt_to_phys(gva)
+        .next()
+        .map_or(u64::MAX, |mapping| mapping.phys_base)
+}
+
 #[guest_function("WriteMappedBuffer")]
 fn write_mapped_buffer(base: u64, len: u64) -> bool {
     let base = base as usize as *mut u8;
@@ -1389,6 +1397,119 @@ fn write_mapped_buffer(base: u64, len: u64) -> bool {
 
     // should never reach this
     true
+}
+
+/// Byte `i` of the pattern the guest writes for `seed`.
+fn pattern_byte(i: usize, seed: u8) -> u8 {
+    (i as u8).wrapping_add(seed)
+}
+
+fn fill_pattern(data: &mut [u8], seed: u32) {
+    for (i, byte) in data.iter_mut().enumerate() {
+        *byte = pattern_byte(i, seed as u8);
+    }
+}
+
+/// Maps `[base, base + len)` writable at the same GVA and fills it with the
+/// pattern for `seed`. The host reads it back from its own memory.
+#[guest_function("FillMappedBuffer")]
+fn fill_mapped_buffer(base: u64, len: u64, seed: u32) -> u64 {
+    let base = base as usize as *mut u8;
+    let len = len as usize;
+
+    // Callers pass a page-aligned base and a nonzero length, so rounding the
+    // length up covers the whole buffer.
+    unsafe {
+        hyperlight_guest_bin::paging::map_region(
+            base as _,
+            base as _,
+            len.next_multiple_of(PAGE_SIZE) as u64,
+            MappingKind::Basic(BasicMapping {
+                readable: true,
+                writable: true,
+                executable: false,
+            }),
+        );
+        hyperlight_guest_bin::paging::barrier::first_valid_same_ctx();
+    };
+
+    let data = unsafe { core::slice::from_raw_parts_mut(base, len) };
+    fill_pattern(data, seed);
+    len as u64
+}
+
+/// Maps `[base, base + len)` at the same GVA with the same kind as
+/// `ReadMappedBuffer`, without touching it.
+#[guest_function("MapBuffer")]
+fn map_buffer(base: u64, len: u64) -> bool {
+    unsafe {
+        hyperlight_guest_bin::paging::map_region(
+            base as _,
+            base as _,
+            (len as usize).next_multiple_of(PAGE_SIZE) as u64,
+            MappingKind::Basic(BasicMapping {
+                readable: true,
+                writable: true,
+                executable: true,
+            }),
+        );
+        hyperlight_guest_bin::paging::barrier::first_valid_same_ctx();
+    }
+    true
+}
+
+/// Maps `len` bytes of guest physical memory at `gpa` to `gva`, writable,
+/// without touching them.
+#[guest_function("MapBufferAt")]
+fn map_buffer_at(gva: u64, gpa: u64, len: u64) -> bool {
+    unsafe {
+        hyperlight_guest_bin::paging::map_region(
+            gpa as _,
+            gva as _,
+            (len as usize).next_multiple_of(PAGE_SIZE) as u64,
+            MappingKind::Basic(BasicMapping {
+                readable: true,
+                writable: true,
+                executable: false,
+            }),
+        );
+        hyperlight_guest_bin::paging::barrier::first_valid_same_ctx();
+    }
+    true
+}
+
+/// Fills `len` bytes at `base`, which an earlier call already mapped.
+#[guest_function("FillMappedBufferNoMap")]
+fn fill_mapped_buffer_no_map(base: u64, len: u64, seed: u32) -> u64 {
+    let data = unsafe { core::slice::from_raw_parts_mut(base as usize as *mut u8, len as usize) };
+    fill_pattern(data, seed);
+    len
+}
+
+/// Returns `len` bytes of the pattern for `seed` as the call result.
+#[guest_function("ReturnPattern")]
+fn return_pattern(len: u64, seed: u32) -> Vec<u8> {
+    let mut data = vec![0u8; len as usize];
+    fill_pattern(&mut data, seed);
+    data
+}
+
+/// Builds the same pattern as `ReturnPattern` in guest memory and returns
+/// only its length. This is the guest-side cost both output paths share.
+#[guest_function("BuildPattern")]
+fn build_pattern(len: u64, seed: u32) -> u64 {
+    let mut data = vec![0u8; len as usize];
+    fill_pattern(&mut data, seed);
+    black_box(&data);
+    len
+}
+
+/// Like `ReturnPattern`, as one byte chunk.
+#[guest_function("ReturnPatternChunks")]
+fn return_pattern_chunks(len: u64, seed: u32) -> Vec<Bytes> {
+    let mut data = vec![0u8; len as usize];
+    fill_pattern(&mut data, seed);
+    vec![Bytes::from(data)]
 }
 
 fn dicachesync(_base: *mut u8, _len: usize) {
