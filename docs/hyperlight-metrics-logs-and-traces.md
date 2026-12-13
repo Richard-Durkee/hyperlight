@@ -16,6 +16,24 @@ The following metrics are provided and are enabled by default:
 
 * `guest_errors_total` - Counter that tracks the number of guest errors by error code.
 * `guest_cancellations_total` - Counter that tracks the number of guest executions that have been cancelled because the execution time exceeded the time allowed.
+* `guest_aborts_total` - Counter that tracks the number of guest aborts by error code. A guest aborts when it panics, hits a CPU exception or calls `abort`. A Rust guest panic has code 8 (`ErrorCode::UnknownError`), a CPU exception has code 15 (`ErrorCode::GuestError`), and a C guest's `abort()` has code 0. The guest chooses the code, so codes that are not an `ErrorCode` are counted as 8. Aborts during sandbox initialization are counted too. An abort message longer than the host's abort buffer is counted with the code the guest sent, though the returned error has code 0.
+* `sandbox_poisoned_total` - Counter that tracks the number of failed operations that left a sandbox poisoned, by reason. A guest call that does not run to completion poisons the sandbox. So do some snapshot and restore failures. A restore that fails on an already poisoned sandbox is counted again.
+* `sandbox_unrecoverable_total` - Counter that tracks the number of failed operations that left a sandbox unrecoverable, by reason.
+* `sandbox_rejected_operations_total` - Counter that tracks the number of `Sandbox` operations rejected because the sandbox was poisoned or unrecoverable, by `status` (`poisoned` or `unrecoverable`). Stream reads and writes that fail on a poisoned sandbox are not counted.
+
+The `reason` label of `sandbox_poisoned_total` and `sandbox_unrecoverable_total` has one of these values:
+
+* `guest_abort` - The guest aborted. `guest_aborts_total` has its error code.
+* `memory_violation` - The guest accessed memory that is unmapped or that it lacks permission for, as seen by the hypervisor. A page fault the guest's exception handler catches is a `guest_abort` with code 15.
+* `cancelled` - The host cancelled a guest call, for example with `InterruptHandle::kill`, even before the guest started running it. `guest_cancellations_total` also counts cancellations that leave the sandbox ready.
+* `transport` - The virtqueue transport between host and guest failed, including a host function call or response the host could not read or write.
+* `vcpu_error` - Running the vCPU or decoding its exit failed in the hypervisor backend.
+* `unexpected_exit` - The vCPU exited for a reason Hyperlight does not handle.
+* `other` - Any other failure while the guest ran. With the `crashdump` or `gdb` features, a failure to write the crash dump or to hand the crash to the debugger replaces the original error, and it counts here.
+* `snapshot` - Snapshot capture failed after it began changing the sandbox.
+* `restore` - Restore failed after it began changing the sandbox. A restore that fails its compatibility checks changes nothing and is not counted.
+
+A guest function that returns an error runs to completion and leaves the sandbox ready. `guest_errors_total` counts it, and these metrics do not.
 
 The following metrics are provided but are disabled by default:
 

@@ -32,12 +32,16 @@ use crate::hypervisor::InterruptHandle;
 #[cfg(feature = "streams")]
 use crate::hypervisor::hyperlight_vm::{DispatchGuestCallError, RunVmError};
 use crate::hypervisor::hyperlight_vm::{HyperlightVm, HyperlightVmError};
+use crate::hypervisor::regs::CommonSpecialRegisters;
+#[cfg(target_arch = "x86_64")]
+use crate::hypervisor::regs::MsrEntry;
 use crate::hypervisor::virtual_machine::get_available_hypervisor;
 use crate::mem::memory_region::{MemoryRegion, MemoryRegionFlags};
 use crate::mem::mgr::SandboxMemoryManager;
 use crate::mem::shared_mem::{HostSharedMemory, SharedMemory as _};
 use crate::metrics::{
-    METRIC_GUEST_ERROR, METRIC_GUEST_ERROR_LABEL_CODE, maybe_time_and_emit_guest_call,
+    METRIC_GUEST_ERROR, METRIC_GUEST_ERROR_LABEL_CODE, SandboxFailureReason,
+    maybe_time_and_emit_guest_call, record_rejected_operation, record_sandbox_failure,
 };
 use crate::sandbox::snapshot::SnapshotMemoryBacking;
 use crate::{HyperlightError, Result, log_then_return};
@@ -193,11 +197,13 @@ fn normalize_page_table_roots(roots: Vec<u64>, active_root: u64) -> Vec<u64> {
 
 impl Sandbox {
     fn check_ready(&self) -> Result<()> {
-        match self.status {
-            SandboxStatus::Ready => Ok(()),
-            SandboxStatus::Poisoned => Err(HyperlightError::PoisonedSandbox),
-            SandboxStatus::Unrecoverable => Err(HyperlightError::UnrecoverableSandbox),
-        }
+        let error = match self.status {
+            SandboxStatus::Ready => return Ok(()),
+            SandboxStatus::Poisoned => HyperlightError::PoisonedSandbox,
+            SandboxStatus::Unrecoverable => HyperlightError::UnrecoverableSandbox,
+        };
+        record_rejected_operation(self.status);
+        Err(error)
     }
 
     fn poison(&mut self) {
@@ -576,6 +582,14 @@ impl Sandbox {
     /// Capture a snapshot whose scratch has `scratch_size` bytes. The sandbox
     /// continues from it.
     fn capture_snapshot(&mut self, scratch_size: usize) -> Result<Arc<Snapshot>> {
+        let result = self.capture_snapshot_inner(scratch_size);
+        if result.is_err() {
+            record_sandbox_failure(self.status, SandboxFailureReason::Snapshot);
+        }
+        result
+    }
+
+    fn capture_snapshot_inner(&mut self, scratch_size: usize) -> Result<Arc<Snapshot>> {
         self.mem_mgr.abort_buffer.clear();
 
         let mapped_regions_iter = self.vm.get_mapped_regions();
@@ -790,6 +804,7 @@ impl Sandbox {
     #[instrument(err(Debug), skip_all, parent = Span::current())]
     pub fn restore(&mut self, snapshot: Arc<Snapshot>) -> Result<()> {
         if self.status.is_unrecoverable() {
+            record_rejected_operation(self.status);
             return Err(HyperlightError::UnrecoverableSandbox);
         }
 
@@ -844,6 +859,26 @@ impl Sandbox {
             .validate_snapshot_vcpu(sregs, msrs)
             .map_err(|error| HyperlightVmError::Restore(error.into()))?;
 
+        let result = self.restore_validated(
+            &snapshot,
+            sregs,
+            #[cfg(target_arch = "x86_64")]
+            msrs,
+        );
+        if result.is_err() {
+            record_sandbox_failure(self.status, SandboxFailureReason::Restore);
+        }
+        result
+    }
+
+    /// Restore a snapshot that passed the compatibility checks. Every error
+    /// leaves the sandbox poisoned or unrecoverable.
+    fn restore_validated(
+        &mut self,
+        snapshot: &Arc<Snapshot>,
+        sregs: &CommonSpecialRegisters,
+        #[cfg(target_arch = "x86_64")] msrs: &[MsrEntry],
+    ) -> Result<()> {
         self.snapshot = None;
 
         if let Err(error) = self.remove_dynamic_mappings() {
@@ -858,7 +893,7 @@ impl Sandbox {
             self.progress_pending = false;
         }
 
-        if let Err(error) = self.restore_memory_and_mappings(&snapshot) {
+        if let Err(error) = self.restore_memory_and_mappings(snapshot) {
             self.status = SandboxStatus::Unrecoverable;
             return Err(error);
         }
@@ -1368,6 +1403,10 @@ impl Sandbox {
         result.map_err(|failure| {
             if failure.poison {
                 self.poison();
+                record_sandbox_failure(
+                    self.status,
+                    SandboxFailureReason::from_guest_execution_error(&failure.error),
+                );
             }
 
             failure.error
@@ -3982,6 +4021,107 @@ mod tests {
             assert_eq!(target.status(), SandboxStatus::Ready);
             assert_eq!(target.call::<i32>("GetStatic", ()).unwrap(), 42);
         }
+    }
+
+    /// Snapshot and restore failures are counted by the status they leave behind.
+    #[test]
+    #[cfg(not(gdb))]
+    fn snapshot_and_restore_failures_are_counted() {
+        use metrics::{Key, Label};
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+        use metrics_util::{CompositeKey, MetricKind};
+
+        #[cfg(target_arch = "x86_64")]
+        let reset_operation = VmOperation::SetSregs;
+        #[cfg(target_arch = "aarch64")]
+        let reset_operation = VmOperation::ResetVcpu;
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let snapshot = metrics::with_local_recorder(&recorder, || {
+            let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+                .build()
+                .unwrap();
+            let ready = sandbox.snapshot().unwrap();
+
+            // A restore that fails its compatibility check changes nothing
+            let mut extra = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+                .build()
+                .unwrap();
+            extra.register_host_function("Extra", || Ok(())).unwrap();
+            let incompatible = extra.snapshot().unwrap();
+            assert!(matches!(
+                sandbox.restore(incompatible.clone()),
+                Err(HyperlightError::SnapshotHostFunctionMismatch { .. })
+            ));
+            assert!(sandbox.status().is_ready());
+
+            // A ready sandbox whose restore fails to reset the vCPU
+            let fault_plan = sandbox.vm.inject_vm_faults([reset_operation]);
+            sandbox.restore(ready.clone()).unwrap_err();
+            assert!(fault_plan.is_consumed());
+            assert!(sandbox.status().is_poisoned());
+
+            // The compatibility check does not count on a poisoned sandbox either
+            assert!(matches!(
+                sandbox.restore(incompatible),
+                Err(HyperlightError::SnapshotHostFunctionMismatch { .. })
+            ));
+            assert!(sandbox.status().is_poisoned());
+
+            // A poisoned sandbox whose restore fails again
+            let fault_plan = sandbox.vm.inject_vm_faults([reset_operation]);
+            sandbox.restore(ready.clone()).unwrap_err();
+            assert!(fault_plan.is_consumed());
+            assert!(sandbox.status().is_poisoned());
+            sandbox.restore(ready.clone()).unwrap();
+
+            // A capture that fails to map the new snapshot
+            sandbox.call::<i32>("AddToStatic", 42i32).unwrap();
+            let fault_plan = sandbox
+                .vm
+                .inject_vm_faults([VmOperation::Map(MemoryRegionType::Snapshot)]);
+            assert!(sandbox.snapshot().is_err());
+            assert!(fault_plan.is_consumed());
+            assert_eq!(sandbox.status(), SandboxStatus::Unrecoverable);
+
+            // Restore is rejected on an unrecoverable sandbox
+            assert!(matches!(
+                sandbox.restore(ready),
+                Err(HyperlightError::UnrecoverableSandbox)
+            ));
+
+            snapshotter.snapshot()
+        });
+        let snapshot = snapshot.into_hashmap();
+        let counter = |name: &'static str, label: (&'static str, &'static str)| {
+            let key = CompositeKey::new(
+                MetricKind::Counter,
+                Key::from_parts(name, vec![Label::new(label.0, label.1)]),
+            );
+            match snapshot.get(&key) {
+                Some((_, _, DebugValue::Counter(value))) => *value,
+                _ => 0,
+            }
+        };
+
+        assert_eq!(counter("sandbox_poisoned_total", ("reason", "restore")), 2);
+        assert_eq!(
+            counter("sandbox_unrecoverable_total", ("reason", "snapshot")),
+            1
+        );
+        assert_eq!(
+            counter(
+                "sandbox_rejected_operations_total",
+                ("status", "unrecoverable")
+            ),
+            1
+        );
+        let failure_series = snapshot
+            .keys()
+            .filter(|key| key.key().name().starts_with("sandbox_"))
+            .count();
+        assert_eq!(failure_series, 3);
     }
 
     #[test]

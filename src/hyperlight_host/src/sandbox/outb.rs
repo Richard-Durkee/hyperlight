@@ -18,6 +18,7 @@ use crate::hypervisor::regs::CommonRegisters;
 use crate::mem::mgr::SandboxMemoryManager;
 use crate::mem::shared_mem::HostSharedMemory;
 use crate::mem::virtq;
+use crate::metrics::record_guest_abort;
 #[cfg(feature = "mem_profile")]
 use crate::sandbox::trace::MemTraceInfo;
 
@@ -153,11 +154,15 @@ fn outb_abort(
             };
 
             buffer.clear();
+            record_guest_abort(guest_error_code);
             return result;
         }
 
         if buffer.len() >= MAX_ABORT_BUFFER_LEN {
+            // The error keeps code 0, but the metric counts the code the guest sent
+            let guest_error_code = *buffer.first().unwrap_or(&0);
             buffer.clear();
+            record_guest_abort(guest_error_code);
             return Err(HandleOutbError::GuestAborted {
                 code: 0,
                 message: "Guest abort buffer overflowed".into(),

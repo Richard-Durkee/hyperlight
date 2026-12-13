@@ -5,6 +5,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Prerelease] - Unreleased
 
 ### Added
+* Sandbox failure metrics. `sandbox_poisoned_total` and
+  `sandbox_unrecoverable_total` count failed operations that leave a sandbox
+  poisoned or unrecoverable, by `reason`. `guest_aborts_total` counts guest
+  aborts, panics and CPU exceptions by error `code`.
+  `sandbox_rejected_operations_total` counts operations rejected because the
+  sandbox was poisoned or unrecoverable, by `status`.
 * `QueueConfig` groups transport queue settings with `DEFAULT_HOST_TO_GUEST`
   and `DEFAULT_GUEST_TO_HOST` defaults. `SandboxBuilder` accepts and
   reports normalized settings for each direction.
