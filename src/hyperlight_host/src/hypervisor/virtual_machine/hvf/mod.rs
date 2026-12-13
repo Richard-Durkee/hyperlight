@@ -1027,8 +1027,9 @@ impl MemorySpace {
         // If the lock is currently being held exclusively, then it
         // must be held by a different memory space (since we have an
         // &mut self reference, and the write-side of the lock is only
-        // taken here and by a codepath that also uses an &mut self
-        // reference and does not cover any calls to us), so we only
+        // taken here, in `MemorySpace::drop`, and by a codepath that also
+        // uses an &mut self reference and does not cover any calls to us),
+        // so we only
         // need to opportunistically try to take it.
         //
         // Unlike pthread_mutex_trylock,
@@ -1054,8 +1055,8 @@ impl MemorySpace {
             }
         } && current.space_id == Some(self.id)
         {
-            // This can't block for long: the only place that read
-            // locks are taken is here, and every other reader will
+            // This can't block for long: the only places that read
+            // locks are taken are here and `MemorySpace::drop`, and every other reader will
             // bail out quickly when it sees that its id does not
             // match. Given parking_lot's fairness guarantees, it
             // should be impossible for this to block for long enough
@@ -1093,6 +1094,50 @@ impl MemorySpace {
         Ok(MemorySpaceInstalledGuard {
             _loaded_mutex_guard: guard,
         })
+    }
+}
+
+impl Drop for MemorySpace {
+    /// The process has one HVF VM, so a dropped space can still be the one
+    /// loaded in it. Unmap its regions now. Otherwise the VM keeps their pages
+    /// resident after the host frees them, until another space is installed
+    /// and unmaps them during its first vCPU run.
+    fn drop(&mut self) {
+        // As in `update_slot_and_opportunistically_sync`, an exclusive holder of
+        // the lock is either installing another space, which unloads this one,
+        // or using the loaded space, which then is not this one. Either way
+        // there is nothing to do.
+        let Some(mut current) = (loop {
+            match CURRENT_LOADED_MEMORY_SPACE.try_upgradable_read() {
+                Some(guard) => break Some(guard),
+                None if CURRENT_LOADED_MEMORY_SPACE.is_locked_exclusive() => break None,
+                _ => continue,
+            }
+        }) else {
+            return;
+        };
+        if current.space_id != Some(self.id) {
+            return;
+        }
+        current.with_upgraded(|current| {
+            current.space_id = None;
+            current.valid_vcpu = None;
+            // Keep a region that fails to unmap, so the next install retries it.
+            // Slot positions no longer matter: with no space loaded, the next
+            // `sync_space` unmaps whatever is left and rebuilds the list.
+            current.mappings.retain(|mapping| {
+                let Some(region) = mapping else {
+                    return false;
+                };
+                match LoadedMemorySpace::do_unmap(region) {
+                    Ok(()) => false,
+                    Err(error) => {
+                        tracing::error!("Failed to unmap a dropped sandbox region: {error}");
+                        true
+                    }
+                }
+            });
+        });
     }
 }
 
@@ -1291,5 +1336,51 @@ mod tests {
                 x0
             );
         }
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn dropped_memory_space_is_unloaded() {
+        let config = SandboxConfiguration::default();
+        let interrupt_handle =
+            Arc::new(HvfInterruptHandle::new(config.get_interrupt_retry_delay()));
+        // Creates the process's HVF VM if no other test has
+        let _vm = HvfVm::new(interrupt_handle).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut cpu = loop {
+            match HvfCpu::new() {
+                Ok((cpu, _)) => break cpu,
+                Err(TimeoutableError::Timeout) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for an HVF vCPU"
+                    );
+                }
+                Err(TimeoutableError::Error(error)) => panic!("creating HVF vCPU: {error}"),
+            }
+        };
+
+        let memory =
+            ReadonlySharedMemory::from_bytes(&vec![0; page_size::get()], page_size::get()).unwrap();
+        let mut space = MemorySpace::new();
+        let id = space.id;
+        let region = memory.mapping_at(0x10_0000, MemoryRegionType::Snapshot);
+        space.map_memory((0, &region)).unwrap();
+        loop {
+            match space.install_in_cpu(&mut cpu) {
+                Ok(_guard) => break,
+                Err(TimeoutableError::Timeout) => {
+                    assert!(Instant::now() < deadline, "timed out installing the space");
+                }
+                Err(TimeoutableError::Error(error)) => panic!("installing the space: {error}"),
+            }
+        }
+
+        drop(space);
+
+        // Other tests can install their own spaces meanwhile, but none can
+        // load this one again.
+        assert_ne!(CURRENT_LOADED_MEMORY_SPACE.read().space_id, Some(id));
+        drop(memory);
     }
 }
