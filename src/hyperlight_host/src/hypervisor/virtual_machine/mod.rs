@@ -141,7 +141,12 @@ impl HypervisorType {
             // Demand-zero allocation avoids clearing large scratch regions up front.
             Self::Whp => Some(ScratchReset::Replace),
             #[cfg(hvf)]
-            Self::Hvf => None,
+            // macOS has no madvise that frees pages and guarantees zeros
+            // (`MADV_ZERO` zeroes them but keeps them resident), and
+            // HVF keeps the pages it mapped even if the host maps new memory
+            // at the same address. A fresh allocation, mapped in place of the
+            // old one, releases them.
+            Self::Hvf => Some(ScratchReset::Replace),
         };
 
         // TODO: Measure break-even scratch sizes to choose a size-based default per backend.
@@ -710,16 +715,12 @@ pub(crate) fn hyperv_msr_reset_indices(
 #[cfg(test)]
 mod tests {
     #[test]
-    #[cfg(any(mshv3, hvf))]
+    #[cfg(mshv3)]
     fn rejects_unsupported_memory_reset_strategy() {
         use super::HypervisorType;
         use crate::MemoryResetStrategy;
 
-        #[cfg(mshv3)]
-        let hypervisor = HypervisorType::Mshv;
-        #[cfg(hvf)]
-        let hypervisor = HypervisorType::Hvf;
-        let error = hypervisor
+        let error = HypervisorType::Mshv
             .resolve_memory_reset_strategy(MemoryResetStrategy::Discard)
             .unwrap_err();
         assert!(matches!(
@@ -727,6 +728,27 @@ mod tests {
             crate::HyperlightError::UnsupportedMemoryResetStrategy {
                 strategy: MemoryResetStrategy::Discard,
             }
+        ));
+    }
+
+    #[test]
+    #[cfg(hvf)]
+    fn hvf_discards_by_replacing_scratch() {
+        use super::{HypervisorType, ScratchReset};
+        use crate::MemoryResetStrategy;
+
+        for strategy in [
+            MemoryResetStrategy::PlatformDefault,
+            MemoryResetStrategy::Discard,
+        ] {
+            assert!(matches!(
+                HypervisorType::Hvf.resolve_memory_reset_strategy(strategy),
+                Ok(ScratchReset::Replace)
+            ));
+        }
+        assert!(matches!(
+            HypervisorType::Hvf.resolve_memory_reset_strategy(MemoryResetStrategy::ZeroInPlace),
+            Ok(ScratchReset::ZeroInPlace)
         ));
     }
 

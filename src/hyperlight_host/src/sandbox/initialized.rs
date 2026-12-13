@@ -32,7 +32,7 @@ use crate::hypervisor::InterruptHandle;
 #[cfg(feature = "streams")]
 use crate::hypervisor::hyperlight_vm::{DispatchGuestCallError, RunVmError};
 use crate::hypervisor::hyperlight_vm::{HyperlightVm, HyperlightVmError};
-use crate::hypervisor::virtual_machine::get_available_hypervisor;
+use crate::hypervisor::virtual_machine::{ScratchReset, get_available_hypervisor};
 use crate::mem::memory_region::{MemoryRegion, MemoryRegionFlags};
 use crate::mem::mgr::SandboxMemoryManager;
 use crate::mem::shared_mem::{HostSharedMemory, SharedMemory as _};
@@ -576,6 +576,7 @@ impl Sandbox {
     /// Capture a snapshot whose scratch has `scratch_size` bytes. The sandbox
     /// continues from it.
     fn capture_snapshot(&mut self, scratch_size: usize) -> Result<Arc<Snapshot>> {
+        let reset = self.memory_reset()?;
         self.mem_mgr.abort_buffer.clear();
 
         let mapped_regions_iter = self.vm.get_mapped_regions();
@@ -633,14 +634,15 @@ impl Sandbox {
             self.snapshot = None;
             return Err(error);
         }
-        let (snapshot_mem, scratch_mem) = match self.mem_mgr.install_captured_snapshot(&snapshot) {
-            Ok(memory) => memory,
-            Err(error) => {
-                self.status = SandboxStatus::Unrecoverable;
-                self.snapshot = None;
-                return Err(error);
-            }
-        };
+        let (snapshot_mem, scratch_mem) =
+            match self.mem_mgr.install_captured_snapshot(&snapshot, reset) {
+                Ok(memory) => memory,
+                Err(error) => {
+                    self.status = SandboxStatus::Unrecoverable;
+                    self.snapshot = None;
+                    return Err(error);
+                }
+            };
         if let Err(error) = self.vm.update_snapshot_mapping(snapshot_mem) {
             self.status = SandboxStatus::Unrecoverable;
             self.snapshot = None;
@@ -673,10 +675,14 @@ impl Sandbox {
         Ok(())
     }
 
-    fn restore_memory_and_mappings(&mut self, snapshot: &Snapshot) -> Result<()> {
+    /// How this sandbox's backend clears scratch for its reset strategy.
+    fn memory_reset(&self) -> Result<ScratchReset> {
         let hypervisor = get_available_hypervisor().ok_or(HyperlightError::NoHypervisorFound())?;
-        let reset =
-            hypervisor.resolve_memory_reset_strategy(self.config.get_memory_reset_strategy())?;
+        hypervisor.resolve_memory_reset_strategy(self.config.get_memory_reset_strategy())
+    }
+
+    fn restore_memory_and_mappings(&mut self, snapshot: &Snapshot) -> Result<()> {
+        let reset = self.memory_reset()?;
         let (snapshot_mem, scratch_mem) = self.mem_mgr.restore_snapshot(snapshot, reset)?;
         self.vm
             .update_snapshot_mapping(snapshot_mem)
@@ -2466,7 +2472,7 @@ mod tests {
             #[cfg(target_os = "windows")]
             HypervisorType::Whp => true,
             #[cfg(hvf)]
-            HypervisorType::Hvf => false,
+            HypervisorType::Hvf => true,
         };
         for strategy in [
             MemoryResetStrategy::PlatformDefault,
@@ -2513,9 +2519,183 @@ mod tests {
 
             sandbox.restore(snapshot).unwrap();
 
-            let replaces =
-                cfg!(target_os = "windows") && strategy != MemoryResetStrategy::ZeroInPlace;
+            let replaces = (cfg!(target_os = "windows") || cfg!(hvf))
+                && strategy != MemoryResetStrategy::ZeroInPlace;
             assert_eq!(sandbox.mem_mgr.scratch_mem.base_addr() != base, replaces);
+            assert_eq!(
+                sandbox
+                    .call::<Vec<u8>>("ReadMappedBuffer", (gpa, 8u64, true))
+                    .unwrap(),
+                [0; 8]
+            );
+        }
+    }
+
+    /// Host pages of `range` in the sandbox's scratch that the host holds.
+    #[cfg(unix)]
+    fn resident_scratch_pages(sandbox: &Sandbox, range: std::ops::Range<usize>) -> usize {
+        let page = page_size::get();
+        let start = range.start / page * page;
+        let end = range.end.next_multiple_of(page);
+        let mut pages = vec![0u8; (end - start) / page];
+        let address = sandbox.mem_mgr.scratch_mem.base_addr() + start;
+        // SAFETY: The range lies within the sandbox's live scratch allocation,
+        // and `pages` has one byte per host page of it.
+        let ret = unsafe {
+            libc::mincore(
+                address as *mut libc::c_void,
+                end - start,
+                pages.as_mut_ptr().cast(),
+            )
+        };
+        assert_eq!(ret, 0, "{}", std::io::Error::last_os_error());
+        pages.iter().filter(|&&page| page & 1 != 0).count()
+    }
+
+    /// Scratch the guest has not allocated, below the transport arena, as
+    /// offsets into scratch.
+    #[cfg(unix)]
+    fn unallocated_scratch(sandbox: &Sandbox) -> std::ops::Range<usize> {
+        let mgr = &sandbox.mem_mgr;
+        let base = hyperlight_common::layout::scratch_base_gpa(mgr.scratch_mem.mem_size());
+        let start = mgr.first_free_scratch_gpa() + mgr.scratch_allocated_bytes().unwrap();
+        let end = mgr.layout.get_transport_arena().base_addr();
+        usize::try_from(start - base).unwrap()..usize::try_from(end - base).unwrap()
+    }
+
+    /// Whether the backend in use clears scratch by writing zeros over all
+    /// of it, at a snapshot capture (`capture`) or a restore.
+    #[cfg(unix)]
+    #[cfg_attr(not(hvf), allow(unused_variables))]
+    fn clears_scratch_by_writing(strategy: MemoryResetStrategy, capture: bool) -> bool {
+        use crate::hypervisor::virtual_machine::{HypervisorType, get_available_hypervisor};
+        match get_available_hypervisor().unwrap() {
+            #[cfg(kvm)]
+            HypervisorType::Kvm => strategy == MemoryResetStrategy::ZeroInPlace,
+            #[cfg(mshv3)]
+            HypervisorType::Mshv => true,
+            // A restore replaces scratch unless asked to zero it in place. A
+            // capture always zeroes freed scratch in place. Zeroing in place
+            // writes only where macOS refuses `MADV_ZERO`.
+            #[cfg(hvf)]
+            HypervisorType::Hvf => {
+                (capture || strategy == MemoryResetStrategy::ZeroInPlace)
+                    && !crate::mem::shared_mem::macos_zeroes_without_allocating()
+            }
+        }
+    }
+
+    /// A restore leaves the scratch the guest dirtied zeroed, and does not
+    /// make the host hold scratch the snapshot does not need.
+    #[test]
+    #[cfg(unix)]
+    fn restore_does_not_allocate_all_scratch() {
+        for strategy in [
+            MemoryResetStrategy::PlatformDefault,
+            MemoryResetStrategy::ZeroInPlace,
+        ] {
+            let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+                .scratch_size(32 << 20)
+                .memory_reset_strategy(strategy)
+                .build()
+                .unwrap();
+            let snapshot = sandbox.snapshot().unwrap();
+            let free = unallocated_scratch(&sandbox);
+            let pages = free.len() / page_size::get();
+            // MSHV pins all of scratch when it maps it.
+            #[cfg(mshv3)]
+            let pinned = matches!(
+                crate::hypervisor::virtual_machine::get_available_hypervisor(),
+                Some(crate::hypervisor::virtual_machine::HypervisorType::Mshv)
+            );
+            #[cfg(not(mshv3))]
+            let pinned = false;
+            if !pinned {
+                let held = resident_scratch_pages(&sandbox, free.clone());
+                assert!(
+                    held < pages / 8,
+                    "{strategy:?}: {held} of {pages} pages held"
+                );
+            }
+
+            let (gpa, offset) = free_scratch_page(&sandbox);
+            sandbox.mem_mgr.scratch_mem.write(offset, u64::MAX).unwrap();
+            assert_eq!(
+                sandbox
+                    .call::<Vec<u8>>("ReadMappedBuffer", (gpa, 8u64, true))
+                    .unwrap(),
+                [0xff; 8]
+            );
+            sandbox.restore(snapshot).unwrap();
+
+            assert_eq!(sandbox.mem_mgr.scratch_mem.read::<u64>(offset).unwrap(), 0);
+            assert_eq!(
+                sandbox
+                    .call::<Vec<u8>>("ReadMappedBuffer", (gpa, 8u64, true))
+                    .unwrap(),
+                [0; 8]
+            );
+            if !clears_scratch_by_writing(strategy, false) {
+                let held = resident_scratch_pages(&sandbox, free.clone());
+                assert!(
+                    held < pages / 8,
+                    "{strategy:?}: {held} of {pages} pages held"
+                );
+            }
+        }
+    }
+
+    /// Taking a snapshot zeroes the scratch the guest's allocator gave out,
+    /// without making the host hold the pages the guest took but never wrote.
+    #[test]
+    #[cfg(unix)]
+    fn snapshot_does_not_allocate_freed_scratch() {
+        for strategy in [
+            MemoryResetStrategy::PlatformDefault,
+            MemoryResetStrategy::ZeroInPlace,
+        ] {
+            let mut sandbox = SandboxBuilder::from_file(simple_guest_as_pathbuf())
+                .scratch_size(32 << 20)
+                .memory_reset_strategy(strategy)
+                .build()
+                .unwrap();
+            let free = unallocated_scratch(&sandbox);
+            let pages = free.len() / page_size::get();
+            let (gpa, offset) = free_scratch_page(&sandbox);
+            assert!(free.contains(&offset));
+            // Let the guest map the page before the host writes to it.
+            assert_eq!(
+                sandbox
+                    .call::<Vec<u8>>("ReadMappedBuffer", (gpa, 8u64, true))
+                    .unwrap(),
+                [0; 8]
+            );
+
+            let held_before = resident_scratch_pages(&sandbox, free.clone());
+
+            // Give out all of it, as a guest kernel taking memory for its own
+            // allocator does, and write to one page.
+            let scratch = &sandbox.mem_mgr.scratch_mem;
+            let base = hyperlight_common::layout::scratch_base_gpa(scratch.mem_size());
+            let allocator_end = scratch.mem_size()
+                - hyperlight_common::layout::SCRATCH_TOP_ALLOCATOR_OFFSET as usize;
+            scratch
+                .write(allocator_end, base + free.end as u64)
+                .unwrap();
+            assert!(sandbox.mem_mgr.scratch_allocated_bytes().unwrap() >= free.len() as u64);
+            sandbox.mem_mgr.scratch_mem.write(offset, u64::MAX).unwrap();
+
+            sandbox.snapshot().unwrap();
+
+            assert_eq!(sandbox.mem_mgr.scratch_allocated_bytes().unwrap(), 0);
+            assert_eq!(sandbox.mem_mgr.scratch_mem.read::<u64>(offset).unwrap(), 0);
+            if !clears_scratch_by_writing(strategy, true) {
+                let held = resident_scratch_pages(&sandbox, free.clone());
+                assert!(
+                    held <= held_before + 1,
+                    "{strategy:?}: {held} of {pages} pages held, {held_before} before"
+                );
+            }
             assert_eq!(
                 sandbox
                     .call::<Vec<u8>>("ReadMappedBuffer", (gpa, 8u64, true))

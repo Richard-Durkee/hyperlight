@@ -22,6 +22,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 * Add virtqueue `SlotPool::add_slots(base_addr, count)`, an unsafe method that grows the upper tier with slots outside the pool's layout.
 
 ### Changed
+* On macOS with HVF, `MemoryResetStrategy::PlatformDefault` and `Discard` restore by replacing scratch, so a restore no longer makes all of scratch resident. `ZeroInPlace` uses `MADV_ZERO` on macOS where the kernel supports it. A snapshot capture no longer writes zeros over freed scratch the guest never touched on HVF when `MADV_ZERO` is supported, and discards it on KVM unless the strategy is `ZeroInPlace`.
 * **Breaking:** Windows `HandleWrapper` conversions use raw handles (`*mut c_void`)
   instead of `windows::Win32::Foundation::HANDLE`. Windows error variants use
   `windows-result` 0.101.

@@ -1043,6 +1043,7 @@ impl SandboxMemoryManager<HostSharedMemory> {
     pub(crate) fn install_captured_snapshot(
         &mut self,
         snapshot: &Snapshot,
+        reset: ScratchReset,
     ) -> Result<(
         SnapshotMemoryBacking<GuestSharedMemory>,
         Option<GuestSharedMemory>,
@@ -1065,7 +1066,7 @@ impl SandboxMemoryManager<HostSharedMemory> {
         self.h2g_consumer = None;
         self.apply_snapshot_metadata(snapshot);
         self.update_snapshot_scratch_bookkeeping()?;
-        self.zero_freed_scratch(used_scratch_end)?;
+        self.zero_freed_scratch(used_scratch_end, reset)?;
         self.restore_virtq(virtq)?;
 
         Ok((gsnapshot, None))
@@ -1091,7 +1092,14 @@ impl SandboxMemoryManager<HostSharedMemory> {
 
     /// Zeroes the scratch pages freed by resetting the allocator, up to
     /// `end`, the allocator's end as `used_scratch_end_gpa` read it.
-    fn zero_freed_scratch(&mut self, end: u64) -> Result<()> {
+    ///
+    /// The guest may have taken far more of these pages than it wrote, so
+    /// we avoid writing zeros over them: that would allocate every page.
+    /// With `reset` set to discard, KVM drops the pages. Otherwise we zero
+    /// them in place, which on macOS leaves pages the guest never touched
+    /// unallocated. Unlike a restore, a failed discard here always falls
+    /// back to zeroing: the strategy governs restores, not captures.
+    fn zero_freed_scratch(&mut self, end: u64, reset: ScratchReset) -> Result<()> {
         let scratch_base = hyperlight_common::layout::scratch_base_gpa(self.scratch_mem.mem_size());
         let start = self.first_free_scratch_gpa();
         if end <= start {
@@ -1099,8 +1107,18 @@ impl SandboxMemoryManager<HostSharedMemory> {
         }
         let start = usize::try_from(start - scratch_base)?;
         let end = usize::try_from(end - scratch_base)?;
-        self.scratch_mem
-            .with_exclusivity(|scratch| scratch.as_mut_slice()[start..end].fill(0))?;
+        match reset {
+            #[cfg(kvm)]
+            ScratchReset::Discard { .. } => {
+                if let Err(error) = self.scratch_mem.discard_range(start..end) {
+                    tracing::warn!(%error, "KVM freed scratch discard failed, zeroing in place");
+                    self.scratch_mem.zero_range_in_place(start..end)?;
+                }
+            }
+            ScratchReset::ZeroInPlace | ScratchReset::Replace => {
+                self.scratch_mem.zero_range_in_place(start..end)?;
+            }
+        }
         Ok(())
     }
 

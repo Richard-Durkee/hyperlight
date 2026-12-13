@@ -4,6 +4,7 @@
 use std::ffi::c_void;
 use std::io::Error;
 use std::mem::{align_of, size_of};
+use std::ops::Range;
 #[cfg(unix)]
 use std::ptr::null_mut;
 use std::sync::atomic::Ordering;
@@ -101,8 +102,8 @@ pub enum SharedMemoryError {
     #[error("mprotect failed with os error {0:?}")]
     MprotectFailed(Option<i32>),
 
-    /// A request to discard anonymous memory failed.
-    #[cfg(kvm)]
+    /// A request to discard or zero anonymous memory failed.
+    #[cfg(any(kvm, target_os = "macos"))]
     #[error("madvise failed: {0}")]
     MadviseFailed(std::io::Error),
 
@@ -1569,28 +1570,96 @@ impl HostSharedMemory {
 }
 
 impl HostSharedMemory {
-    pub(crate) fn zero_in_place(&mut self) -> Result<()> {
-        self.with_exclusivity(|e| e.as_mut_slice().fill(0))
+    fn check_range(range: &Range<usize>, mem_size: usize) -> Result<()> {
+        if range.start > range.end {
+            return Err(SharedMemoryError::Bounds(range.start, 0, mem_size));
+        }
+        bounds_check!(range.start, range.len(), mem_size);
+        Ok(())
     }
 
-    /// `MADV_DONTNEED` keeps the mapping and supplies zeroed pages on next access.
-    /// The caller must use KVM, whose MMU notifiers invalidate guest mappings.
+    /// Zeroes the whole region in place, as [`Self::zero_range_in_place`] does.
+    pub(crate) fn zero_in_place(&mut self) -> Result<()> {
+        self.zero_range_in_place(0..self.mem_size())
+    }
+
+    /// Zeroes `range` in place. The allocation and its guest mappings stay.
+    ///
+    /// On macOS, `MADV_ZERO` zeroes the resident host pages that `range`
+    /// covers whole and drops compressed ones, without allocating pages the
+    /// region does not hold. Writing zeros would allocate every page. HVF maps
+    /// the same physical pages, so the guest reads zeros too. Elsewhere, or if
+    /// the kernel refuses `MADV_ZERO`, we write zeros.
+    pub(crate) fn zero_range_in_place(&mut self, range: Range<usize>) -> Result<()> {
+        Self::check_range(&range, self.mem_size())?;
+        self.with_exclusivity(|e| {
+            #[cfg(all(target_os = "macos", not(miri)))]
+            if e.advise_whole_pages(range.clone(), libc::MADV_ZERO).is_ok() {
+                return;
+            }
+            e.as_mut_slice()[range].fill(0);
+        })
+    }
+
+    /// Discards the whole region, as [`Self::discard_range`] does.
     #[cfg(kvm)]
     pub(crate) fn discard_pages(&mut self) -> Result<()> {
-        self.with_exclusivity(|e| {
-            // SAFETY: The write lock covers this private anonymous mapping.
+        self.discard_range(0..self.mem_size())
+    }
+
+    /// `MADV_DONTNEED` keeps the mapping and supplies zeroed pages on next
+    /// access. We zero the host pages at the ends of `range` that it covers
+    /// only in part. The caller must use KVM, whose MMU notifiers invalidate
+    /// guest mappings.
+    #[cfg(kvm)]
+    pub(crate) fn discard_range(&mut self, range: Range<usize>) -> Result<()> {
+        Self::check_range(&range, self.mem_size())?;
+        self.with_exclusivity(|e| e.advise_whole_pages(range, libc::MADV_DONTNEED))?
+    }
+}
+
+/// Whether this macOS zeroes memory with `MADV_ZERO`, which leaves pages
+/// it does not hold unallocated. Older releases refuse it, and under miri
+/// we never call it.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) fn macos_zeroes_without_allocating() -> bool {
+    if cfg!(miri) {
+        return false;
+    }
+    let Ok(memory) = ExclusiveSharedMemory::new(page_size::get()) else {
+        return false;
+    };
+    // SAFETY: The range is the usable page of a mapping we own.
+    unsafe { libc::madvise(memory.base_ptr().cast(), page_size::get(), libc::MADV_ZERO) == 0 }
+}
+
+impl ExclusiveSharedMemory {
+    /// Applies `advice` to the host pages that `range` covers whole, then
+    /// writes zeros to the rest of `range`. The caller checks the bounds.
+    #[cfg(any(kvm, all(target_os = "macos", not(miri))))]
+    fn advise_whole_pages(&mut self, range: Range<usize>, advice: libc::c_int) -> Result<()> {
+        let page = page_size::get();
+        let start = range.start.next_multiple_of(page).min(range.end);
+        let end = (range.end / page * page).max(start);
+        if start < end {
+            // SAFETY: `base_ptr` is host-page aligned, and `start..end` is a
+            // whole number of host pages inside this private anonymous
+            // mapping, which `&mut self` holds exclusively.
             let ret = unsafe {
                 libc::madvise(
-                    e.region.ptr() as *mut libc::c_void,
-                    e.region.size(),
-                    libc::MADV_DONTNEED,
+                    self.base_ptr().add(start).cast::<libc::c_void>(),
+                    end - start,
+                    advice,
                 )
             };
             if ret != 0 {
                 return Err(SharedMemoryError::MadviseFailed(Error::last_os_error()));
             }
-            Ok(())
-        })?
+        }
+        let memory = self.as_mut_slice();
+        memory[range.start..start].fill(0);
+        memory[end..range.end].fill(0);
+        Ok(())
     }
 }
 
@@ -2077,6 +2146,81 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn range_resets_clear_only_their_range() {
+        type Reset = fn(&mut HostSharedMemory, std::ops::Range<usize>) -> Result<()>;
+        let resets: &[Reset] = &[
+            HostSharedMemory::zero_range_in_place,
+            #[cfg(kvm)]
+            HostSharedMemory::discard_range,
+        ];
+        let page = page_size::get();
+        let size = 16 * page;
+        for reset in resets {
+            for range in [
+                0..size,
+                0..0,
+                1..2,
+                100..page,
+                100..3 * page + 5,
+                page..5 * page,
+                2 * page + 1..size,
+                size - 1..size,
+            ] {
+                let (mut host, _guest) = ExclusiveSharedMemory::new(size).unwrap().build();
+                host.with_exclusivity(|e| e.as_mut_slice().fill(0xa5))
+                    .unwrap();
+
+                reset(&mut host, range.clone()).unwrap();
+
+                host.with_exclusivity(|e| {
+                    for (i, &byte) in e.as_slice().iter().enumerate() {
+                        let expected = if range.contains(&i) { 0 } else { 0xa5 };
+                        assert_eq!(byte, expected, "{range:?}: byte {i}");
+                    }
+                })
+                .unwrap();
+            }
+            let (mut host, _guest) = ExclusiveSharedMemory::new(size).unwrap().build();
+            assert!(matches!(
+                reset(&mut host, size - 1..size + 1),
+                Err(SharedMemoryError::Bounds(..))
+            ));
+            #[allow(clippy::reversed_empty_ranges)]
+            let reversed = 2..1;
+            assert!(matches!(
+                reset(&mut host, reversed),
+                Err(SharedMemoryError::Bounds(..))
+            ));
+        }
+    }
+
+    /// On macOS, zeroing in place leaves the pages the region never held
+    /// unallocated.
+    #[test]
+    #[cfg(all(target_os = "macos", not(miri)))]
+    fn zero_in_place_does_not_allocate_untouched_pages() {
+        if !super::macos_zeroes_without_allocating() {
+            return;
+        }
+        let page = page_size::get();
+        let size = 64 * page;
+        let (mut host, _guest) = ExclusiveSharedMemory::new(size).unwrap().build();
+        host.write::<u64>(3 * page, u64::MAX).unwrap();
+
+        host.zero_in_place().unwrap();
+
+        let mut pages = vec![0u8; size / page];
+        // SAFETY: The range is the region's usable memory, and `pages` has
+        // one byte per host page of it.
+        let ret = unsafe { libc::mincore(host.base_ptr().cast(), size, pages.as_mut_ptr().cast()) };
+        assert_eq!(ret, 0);
+        let held = pages.iter().filter(|&&page| page & 1 != 0).count();
+        assert!(held <= 1, "{held} of {} pages held", size / page);
+        assert_eq!(host.read::<u64>(3 * page).unwrap(), 0);
     }
 
     /// Verify that `bounds_check!` rejects offset + size combinations that

@@ -335,9 +335,11 @@ impl SandboxBuilder {
     ///
     /// `ZeroInPlace` writes zeros to existing pages and keeps their mappings.
     /// It can be faster for small sandboxes, but clearing a large
-    /// [`scratch_size`](Self::scratch_size) can slow restores.
+    /// [`scratch_size`](Self::scratch_size) can slow restores. On macOS, where
+    /// the kernel supports `MADV_ZERO`, it zeroes only the pages the sandbox
+    /// holds, which stay allocated.
     ///
-    /// `Discard` releases pages on KVM and replaces the allocation on WHP.
+    /// `Discard` releases pages on KVM and replaces the allocation on WHP and HVF.
     /// It can speed up restores for larger sandboxes, but may slow subsequent
     /// guest calls. Accessing the memory can trigger faults that allocate
     /// physical pages and map them into the VM.
@@ -350,12 +352,14 @@ impl SandboxBuilder {
     /// | Linux / KVM | `ZeroInPlace`, `Discard` | `Discard` |
     /// | Linux / MSHV | `ZeroInPlace` | `ZeroInPlace` |
     /// | Windows / WHP | `ZeroInPlace`, `Discard` | `Discard` |
-    /// | macOS / HVF | `ZeroInPlace` | `ZeroInPlace` |
+    /// | macOS / HVF | `ZeroInPlace`, `Discard` | `Discard` |
     ///
     /// On KVM, `PlatformDefault` falls back to `ZeroInPlace` if discard fails.
     ///
-    /// Applies to equal-size restores. Size changes and recreation always allocate
-    /// fresh scratch. Unsupported choices fail at [`Self::build`] with
+    /// Applies to equal-size restores. On KVM it also decides whether a
+    /// snapshot capture discards the scratch the guest freed, or zeroes it in
+    /// place. Size changes and recreation always allocate fresh scratch.
+    /// Unsupported choices fail at [`Self::build`] with
     /// [`crate::HyperlightError::UnsupportedMemoryResetStrategy`].
     pub fn memory_reset_strategy(mut self, strategy: MemoryResetStrategy) -> Self {
         self.cfg.set_memory_reset_strategy(strategy);

@@ -96,7 +96,8 @@ pub enum GuestMsrError {
 /// All strategies clear scratch to zero. Performance depends on sandbox
 /// size, workload, and backend.
 ///
-/// The strategy controls equal-size restores.
+/// The strategy controls equal-size restores. On KVM it also decides
+/// whether a snapshot capture discards the scratch the guest freed.
 /// Size changes, construction, and recreation allocate fresh scratch.
 /// Unsupported strategies and reset failures return errors.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -107,12 +108,16 @@ pub enum MemoryResetStrategy {
     /// KVM falls back to in-place zeroing if discard fails.
     #[default]
     PlatformDefault,
-    /// Overwrite the existing scratch allocation with zeros.
+    /// Zero the existing scratch allocation in place.
+    ///
+    /// On macOS this uses `MADV_ZERO` where the kernel supports it, which
+    /// leaves pages the sandbox does not hold unallocated. Otherwise it
+    /// writes zeros.
     ZeroInPlace,
     /// Discard scratch contents using OS discard or allocation replacement.
     ///
-    /// KVM uses `MADV_DONTNEED`. Windows replaces the allocation and remaps
-    /// guest memory. MSHV and HVF do not support this strategy.
+    /// KVM uses `MADV_DONTNEED`. Windows and HVF replace the allocation and
+    /// remap guest memory. MSHV does not support this strategy.
     /// Page allocation and mapping costs can be deferred until the guest
     /// accesses the memory.
     Discard,
