@@ -18,6 +18,7 @@ use crate::func::host_functions::{HostFunction, register_host_function};
 use crate::log_build_details;
 use crate::mem::mgr::SandboxMemoryManager;
 use crate::mem::shared_mem::ExclusiveSharedMemory;
+use crate::metrics::{LifecycleOp, time_lifecycle_op};
 #[allow(deprecated)]
 use crate::sandbox::SandboxConfiguration;
 use crate::{Result, Sandbox, new_error};
@@ -132,9 +133,11 @@ impl UninitializedSandbox {
         parent = Span::current()
     )]
     pub fn new(guest_binary: GuestBinary, cfg: Option<SandboxConfiguration>) -> Result<Self> {
-        let cfg = cfg.unwrap_or_default();
-        let snapshot = Snapshot::from_binary(guest_binary, cfg)?;
-        Self::from_snapshot(Arc::new(snapshot), Some(cfg))
+        time_lifecycle_op(LifecycleOp::Create, || {
+            let cfg = cfg.unwrap_or_default();
+            let snapshot = Snapshot::from_binary(guest_binary, cfg)?;
+            Self::from_snapshot(Arc::new(snapshot), Some(cfg))
+        })
     }
 
     /// Creates and initializes the virtual machine, transforming this into a ready-to-use sandbox.
@@ -144,7 +147,7 @@ impl UninitializedSandbox {
     /// [`Sandbox`] can execute guest code and handle function calls.
     #[instrument(err(Debug), skip_all, parent = Span::current(), level = "Trace")]
     pub fn evolve(self) -> Result<Sandbox> {
-        initialize_sandbox(self)
+        time_lifecycle_op(LifecycleOp::Evolve, || initialize_sandbox(self))
     }
 
     /// Map the contents of a file into the guest at a particular address.

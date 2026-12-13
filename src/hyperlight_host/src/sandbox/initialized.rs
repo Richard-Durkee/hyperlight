@@ -37,7 +37,8 @@ use crate::mem::memory_region::{MemoryRegion, MemoryRegionFlags};
 use crate::mem::mgr::SandboxMemoryManager;
 use crate::mem::shared_mem::{HostSharedMemory, SharedMemory as _};
 use crate::metrics::{
-    METRIC_GUEST_ERROR, METRIC_GUEST_ERROR_LABEL_CODE, maybe_time_and_emit_guest_call,
+    DropTimer, LifecycleOp, METRIC_GUEST_ERROR, METRIC_GUEST_ERROR_LABEL_CODE,
+    maybe_time_and_emit_guest_call, time_lifecycle_op,
 };
 use crate::sandbox::snapshot::SnapshotMemoryBacking;
 use crate::{HyperlightError, Result, log_then_return};
@@ -112,6 +113,14 @@ pub struct Sandbox {
     /// updates its guest log level.
     #[allow(deprecated)]
     config: crate::sandbox::SandboxConfiguration,
+    /// Times the drop of the other fields. It must stay the last field.
+    drop_timer: DropTimer,
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        self.drop_timer.start();
+    }
 }
 
 /// Deprecated name for [`Sandbox`].
@@ -230,6 +239,7 @@ impl Sandbox {
             snapshot: None,
             pt_root_finder: None,
             config,
+            drop_timer: DropTimer::default(),
         }
     }
 
@@ -345,6 +355,17 @@ impl Sandbox {
 
     #[allow(deprecated)]
     fn build_from_snapshot(
+        snapshot: Arc<Snapshot>,
+        host_funcs: Arc<Mutex<FunctionRegistry>>,
+        config: crate::sandbox::SandboxConfiguration,
+    ) -> Result<Self> {
+        time_lifecycle_op(LifecycleOp::FromSnapshot, || {
+            Self::build_from_snapshot_inner(snapshot, host_funcs, config)
+        })
+    }
+
+    #[allow(deprecated)]
+    fn build_from_snapshot_inner(
         snapshot: Arc<Snapshot>,
         host_funcs: Arc<Mutex<FunctionRegistry>>,
         mut config: crate::sandbox::SandboxConfiguration,
@@ -576,6 +597,12 @@ impl Sandbox {
     /// Capture a snapshot whose scratch has `scratch_size` bytes. The sandbox
     /// continues from it.
     fn capture_snapshot(&mut self, scratch_size: usize) -> Result<Arc<Snapshot>> {
+        time_lifecycle_op(LifecycleOp::Snapshot, || {
+            self.capture_snapshot_inner(scratch_size)
+        })
+    }
+
+    fn capture_snapshot_inner(&mut self, scratch_size: usize) -> Result<Arc<Snapshot>> {
         self.mem_mgr.abort_buffer.clear();
 
         let mapped_regions_iter = self.vm.get_mapped_regions();
@@ -789,6 +816,10 @@ impl Sandbox {
     /// ```
     #[instrument(err(Debug), skip_all, parent = Span::current())]
     pub fn restore(&mut self, snapshot: Arc<Snapshot>) -> Result<()> {
+        time_lifecycle_op(LifecycleOp::Restore, || self.restore_inner(snapshot))
+    }
+
+    fn restore_inner(&mut self, snapshot: Arc<Snapshot>) -> Result<()> {
         if self.status.is_unrecoverable() {
             return Err(HyperlightError::UnrecoverableSandbox);
         }
@@ -944,8 +975,10 @@ impl Sandbox {
             Self::build_from_snapshot(snapshot, self.host_funcs.clone(), self.config)?;
         recreated.pt_root_finder = self.pt_root_finder.take();
 
-        let old = std::mem::replace(self, recreated);
-        self.vm.adopt_interrupt_handle(old.vm);
+        let mut old = std::mem::replace(self, recreated);
+        self.vm.adopt_interrupt_handle(&mut old.vm);
+        // Dropping `old` tears down its VM
+        drop(old);
         Ok(())
     }
 

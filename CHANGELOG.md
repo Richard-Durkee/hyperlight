@@ -5,6 +5,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Prerelease] - Unreleased
 
 ### Added
+* `sandbox_lifecycle_duration_seconds` times sandbox creation, snapshot
+  capture, restore and drop, by `op`.
 * `QueueConfig` groups transport queue settings with `DEFAULT_HOST_TO_GUEST`
   and `DEFAULT_GUEST_TO_HOST` defaults. `SandboxBuilder` accepts and
   reports normalized settings for each direction.

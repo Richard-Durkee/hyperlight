@@ -16,6 +16,23 @@ The following metrics are provided and are enabled by default:
 
 * `guest_errors_total` - Counter that tracks the number of guest errors by error code.
 * `guest_cancellations_total` - Counter that tracks the number of guest executions that have been cancelled because the execution time exceeded the time allowed.
+* `sandbox_lifecycle_duration_seconds` - Histogram that tracks how long sandbox lifecycle operations take, in seconds by operation. The histogram also tracks the number of each operation. Only operations that succeed are recorded, except `drop`, which is always recorded.
+
+The `op` label of `sandbox_lifecycle_duration_seconds` has one of these values:
+
+* `create` - `UninitializedSandbox::new` loaded the guest binary and laid out the sandbox memory.
+* `evolve` - `UninitializedSandbox::evolve` created the VM and ran guest initialization. `SandboxBuilder::build` from a guest binary records `create` and then `evolve`. `evolve` includes mapping files added with `map_file_cow` into the VM, but not opening them. Memory regions the builder maps are not timed.
+* `from_snapshot` - A sandbox was created from a snapshot, by `SandboxBuilder::from_snapshot`, the deprecated `Sandbox::from_snapshot`, or `Sandbox::recreate`.
+* `snapshot` - `Sandbox::snapshot` captured a snapshot. Returning the snapshot the sandbox already has is not recorded.
+* `restore` - `Sandbox::restore` restored a snapshot. The deprecated `Sandbox::call_guest_function_by_name` restores a snapshot after every call, so it records a `restore` for each call.
+* `drop` - A sandbox was dropped, which frees its memory and host functions, and its VM on KVM, MSHV and Windows. Memory that a snapshot still holds is freed when the last snapshot that uses it is dropped. `Sandbox::recreate` records a `drop` for the sandbox state it replaces.
+
+These durations cover the work each operation does before it returns. Some costs land later, in the next guest call or the next sandbox's `evolve`:
+
+* When restore discards scratch memory or gives the sandbox new scratch, the guest pays for fresh pages as it touches them.
+* On macOS the process has one HVF VM. A sandbox's memory is mapped into it when a vCPU runs the sandbox after another sandbox ran, or on another thread. A dropped sandbox's memory stays mapped until another sandbox runs. Waiting for a free vCPU also falls into `evolve` or the next call.
+* Freeing an older snapshot that nothing else holds can fall into a later operation, such as a call, `snapshot`, `restore` or `drop`.
+* On Windows, `evolve` and `from_snapshot` include any wait for a free surrogate process.
 
 The following metrics are provided but are disabled by default:
 
