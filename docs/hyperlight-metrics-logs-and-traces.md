@@ -16,16 +16,37 @@ The following metrics are provided and are enabled by default:
 
 * `guest_errors_total` - Counter that tracks the number of guest errors by error code.
 * `guest_cancellations_total` - Counter that tracks the number of guest executions that have been cancelled because the execution time exceeded the time allowed.
+* `erroneous_vcpu_kicks_total` - Counter that tracks the number of times a stale cancellation interrupted the vCPU.
+* `vcpu_exits_total` - Counter that tracks the number of vCPU exits by exit reason.
 
-The following metrics are provided but are disabled by default:
+The `reason` label of the vCPU exit metrics has one of these values:
+
+* `halt` - The guest finished initialization or the current call.
+* `io_virtq_notify` - The guest notified the host of new virtqueue work, such as a host function call or a log message.
+* `io_debug_print`, `io_abort` - The guest wrote to the debug print or abort port.
+* `io_trace_batch` - The guest reported trace data. This needs the `trace_guest` feature.
+* `io_trace_memory_alloc`, `io_trace_memory_free` - The guest reported memory allocations and frees. These need the `mem_profile` feature.
+* `io_unknown` - The guest wrote to a port Hyperlight does not handle.
+* `mmio_read`, `mmio_write` - The guest accessed memory that is unmapped or that it lacks permission for.
+* `cancelled` - The vCPU was interrupted, for example by `InterruptHandle::kill`. This includes stale interrupts, which `erroneous_vcpu_kicks_total` also counts. On macOS it includes cancellations while waiting for a free vCPU or the memory space lock. A cancellation the run loop sees before it runs the vCPU is not an exit.
+* `debug` - The vCPU stopped for the debugger. This needs the `gdb` feature on x86_64 debug builds. Time a debugger holds the vCPU is part of the handling time of the exit before it, usually a `debug` or `cancelled` exit.
+* `retry` - The hypervisor asked Hyperlight to run the vCPU again. This happens on KVM and MSHV, except with the `hw-interrupts` feature on x86_64.
+* `unknown` - The vCPU exited for a reason Hyperlight does not handle.
+
+Exits that a hypervisor backend handles itself are not counted, and their time is part of the next exit's run duration. With the `hw-interrupts` feature on x86_64, these include timer configuration and interrupt-related exits, and the run duration includes time the guest is halted waiting for an interrupt.
+
+The following metrics are provided but are disabled by default. The `function_call_metrics` feature enables them:
 
 * `guest_call_duration_seconds` - Histogram that tracks the execution time of guest functions in seconds by function name. The histogram also tracks the number of calls to each function.
 * `host_call_duration_seconds` - Histogram that tracks the execution time of host functions in seconds by function name. The histogram also tracks the number of calls to each function.
+* `vcpu_run_duration_seconds` - Histogram that tracks the wall-clock time from entering the vCPU until it exits, in seconds by exit reason. This includes the hypervisor's entry and exit cost and the backend's work just before entry and after exit. On macOS it also includes creating or syncing the vCPU, and waiting for a free vCPU or the memory space lock.
+* `vcpu_exit_handling_duration_seconds` - Histogram that tracks the time the host spends handling a vCPU exit, from the exit until the vCPU is entered again or the run ends, in seconds by exit reason. For a host function call this includes the host function itself. An exit that ends the run, such as `halt`, has a handling time close to zero.
 
 The rationale for disabling the function call metrics by default is that:
 * A Hyperlight host may wish to provide its own metrics for function calls.
 * Enabling a trace subscriber will cause the function call metrics to be emitted as trace events, which may be sufficient for some use cases.
-* These 2 metrics require string clones for the function names, which may be too expensive for some use cases.
+* The 2 function call metrics require string clones for the function names, which may be too expensive for some use cases.
+* The 2 vCPU timing metrics read the clock twice per vCPU exit. Counting exits alone costs less.
 We might consider enabling these metrics by default in the future.
 
 ## Logs

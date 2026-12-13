@@ -38,7 +38,7 @@ use crate::hypervisor::{InterruptHandle, InterruptHandleImpl};
 use crate::mem::memory_region::{MemoryRegion, MemoryRegionFlags, MemoryRegionType};
 use crate::mem::mgr::SandboxMemoryManager;
 use crate::mem::shared_mem::{GuestSharedMemory, HostSharedMemory, SharedMemory};
-use crate::metrics::{METRIC_ERRONEOUS_VCPU_KICKS, METRIC_GUEST_CANCELLATION};
+use crate::metrics::{METRIC_ERRONEOUS_VCPU_KICKS, METRIC_GUEST_CANCELLATION, VmExitMetrics};
 use crate::sandbox::host_funcs::FunctionRegistry;
 use crate::sandbox::outb::{HandleOutbError, handle_outb};
 use crate::sandbox::snapshot::{NextAction, SnapshotMemoryBacking};
@@ -634,6 +634,7 @@ impl HyperlightVm {
         let mut tc = crate::sandbox::trace::TraceContext::new();
 
         let mut entered = false;
+        let mut exit_metrics = VmExitMetrics::default();
 
         let result = loop {
             // ===== KILL() TIMING POINT 2: Before set_tid() =====
@@ -655,10 +656,12 @@ impl HyperlightVm {
                 // If kill() is called and ran to completion BEFORE this line executes:
                 //    - Will still do a VM entry, but signals will be sent until VM exits
                 entered = true;
+                exit_metrics.entering();
                 let result = self.vm.run_vcpu(
                     #[cfg(feature = "trace_guest")]
                     &mut tc,
                 );
+                exit_metrics.exited(result.as_ref().ok());
 
                 // End current host trace by closing the current span that captures traces
                 // happening when a guest exits and re-enters.
@@ -816,6 +819,8 @@ impl HyperlightVm {
                 }
             }
         };
+        // Crash handling below is not part of handling the exit
+        exit_metrics.finish();
 
         match result {
             Ok(_) => Ok(()),
