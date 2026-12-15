@@ -18,8 +18,8 @@ use super::surrogate_process::SurrogateProcess;
 use super::wrappers::HandleWrapper;
 use crate::HyperlightError::WindowsAPIError;
 use crate::bindings::{
-    AssignProcessToJobObject, CREATE_SUSPENDED, CreateJobObjectA, CreateProcessW, HANDLE,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_LIMIT_INFORMATION,
+    AssignProcessToJobObject, CREATE_SUSPENDED, CloseHandle, CreateJobObjectA, CreateProcessW,
+    HANDLE, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_LIMIT_INFORMATION,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, PROCESS_INFORMATION,
     SECURITY_ATTRIBUTES, STARTUPINFOW, SetInformationJobObject, TerminateJobObject,
 };
@@ -491,6 +491,16 @@ fn create_surrogate_process(
         .ok()
     } {
         log_then_return!(WindowsAPIError(e.clone()));
+    }
+
+    // The surrogate's main thread stays suspended for the life of the
+    // process, so we never need its handle. Close it now rather than leak
+    // one handle per surrogate. The thread itself is kept alive by the
+    // process, not by this handle.
+    // SAFETY: `hThread` was just returned by `CreateProcessW` and is not used
+    // anywhere else.
+    if let Err(e) = unsafe { CloseHandle(process_information.hThread).ok() } {
+        warn!("failed to close surrogate thread handle: {:?}", e);
     }
 
     let job_handle: HANDLE = job_handle.into();

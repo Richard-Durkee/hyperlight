@@ -279,52 +279,70 @@ impl WhpVm {
             WHvCreatePartition(&mut p)
                 .ok()
                 .map_err(|e| CreateVmError::CreateVmFd(e.into()))?;
-            WHvSetPartitionProperty(
-                p,
-                WHvPartitionPropertyCodeProcessorCount,
-                &NUM_CPU as *const _ as *const _,
-                std::mem::size_of_val(&NUM_CPU) as _,
-            )
-            .ok()
-            .map_err(|e| CreateVmError::SetPartitionProperty(e.into()))?;
-
-            Self::disable_tsc_adjust(p)?;
-
-            #[cfg(feature = "hw-interrupts")]
-            Self::enable_lapic_emulation(p)?;
-
-            WHvSetupPartition(p)
+            let mut vcpu_created = false;
+            let setup_result = (|| {
+                WHvSetPartitionProperty(
+                    p,
+                    WHvPartitionPropertyCodeProcessorCount,
+                    &NUM_CPU as *const _ as *const _,
+                    std::mem::size_of_val(&NUM_CPU) as _,
+                )
                 .ok()
-                .map_err(|e| CreateVmError::InitializeVm(e.into()))?;
-            WHvCreateVirtualProcessor(p, 0, 0)
-                .ok()
-                .map_err(|e| CreateVmError::CreateVcpuFd(e.into()))?;
+                .map_err(|e| CreateVmError::SetPartitionProperty(e.into()))?;
 
-            #[cfg(feature = "hw-interrupts")]
-            Self::init_lapic_bulk(p).map_err(|e| CreateVmError::InitializeVm(e.into()))?;
+                Self::disable_tsc_adjust(p)?;
+
+                #[cfg(feature = "hw-interrupts")]
+                Self::enable_lapic_emulation(p)?;
+
+                WHvSetupPartition(p)
+                    .ok()
+                    .map_err(|e| CreateVmError::InitializeVm(e.into()))?;
+                WHvCreateVirtualProcessor(p, 0, 0)
+                    .ok()
+                    .map_err(|e| CreateVmError::CreateVcpuFd(e.into()))?;
+                vcpu_created = true;
+
+                #[cfg(feature = "hw-interrupts")]
+                Self::init_lapic_bulk(p).map_err(|e| CreateVmError::InitializeVm(e.into()))?;
+
+                Ok(())
+            })();
+
+            if let Err(error) = setup_result {
+                if vcpu_created && let Err(cleanup_error) = WHvDeleteVirtualProcessor(p, 0).ok() {
+                    tracing::error!("Failed to delete virtual processor: {cleanup_error:?}");
+                }
+                if let Err(cleanup_error) = WHvDeletePartition(p).ok() {
+                    tracing::error!("Failed to delete partition: {cleanup_error:?}");
+                }
+                return Err(error);
+            }
 
             p
         };
 
-        let surrogate_process = if no_surrogate {
-            None
-        } else {
-            let mgr = get_surrogate_process_manager()
-                .map_err(|e| CreateVmError::SurrogateProcess(e.to_string()))?;
-            Some(
-                mgr.get_surrogate_process()
-                    .map_err(|e| CreateVmError::SurrogateProcess(e.to_string()))?,
-            )
-        };
-
-        Ok(WhpVm {
+        // Build the VM before taking a surrogate so that `Drop` deletes the
+        // partition if getting the surrogate fails.
+        let mut vm = WhpVm {
             partition,
-            surrogate_process,
+            surrogate_process: None,
             file_mappings: Vec::new(),
             _no_surrogate_guard: no_surrogate_guard,
             #[cfg(feature = "hw-interrupts")]
             timer: None,
-        })
+        };
+
+        if !no_surrogate {
+            let mgr = get_surrogate_process_manager()
+                .map_err(|e| CreateVmError::SurrogateProcess(e.to_string()))?;
+            vm.surrogate_process = Some(
+                mgr.get_surrogate_process()
+                    .map_err(|e| CreateVmError::SurrogateProcess(e.to_string()))?,
+            );
+        }
+
+        Ok(vm)
     }
 
     /// `TscAdjustSupport` makes a write to `TSC` or `TSC_ADJUST` move the other
