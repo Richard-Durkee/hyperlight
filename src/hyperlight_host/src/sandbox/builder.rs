@@ -9,6 +9,7 @@ use hyperlight_common::func::ValueTuple;
 use tracing_core::LevelFilter;
 
 use crate::func::HostFunction;
+use crate::mem::layout::SandboxMemoryLayout;
 use crate::mem::memory_region::MemoryRegion;
 use crate::sandbox::MemoryResetStrategy;
 #[allow(deprecated)]
@@ -320,6 +321,10 @@ impl SandboxBuilder {
     /// Set how much writable memory to offer the guest. Scratch backs the
     /// guest heap and stack. On x86-64, a multiple of 2 MiB may let MSHV
     /// fault in guest memory faster.
+    ///
+    /// Scratch also holds both queues' rings and buffer pools and the guest
+    /// page tables, so larger queue pools raise the smallest scratch size
+    /// that [`Self::build`] accepts. [`Self::min_scratch_size`] reports it.
     pub fn scratch_size(mut self, size: usize) -> Self {
         self.cfg.set_scratch_size(size);
         self
@@ -328,6 +333,27 @@ impl SandboxBuilder {
     /// How much writable memory is offered to the guest.
     pub fn get_scratch_size(&self) -> usize {
         self.cfg.get_scratch_size()
+    }
+
+    /// The smallest scratch size the current queue settings allow.
+    ///
+    /// The guest-to-host and host-to-guest queue pools are carved out of
+    /// scratch, so this grows with their pool pages. It does not include the
+    /// guest page tables, which are also placed in scratch, or room for the
+    /// guest heap and stack, so a working scratch size must be larger.
+    ///
+    /// When building from a snapshot, this is the minimum for the snapshot's
+    /// queue layout. [`Self::build`] then takes the scratch size from the
+    /// snapshot, so the value only matters for a restore to another size.
+    /// Fails if the queue settings cannot be laid out.
+    pub fn min_scratch_size(&self) -> Result<usize> {
+        match &self.source {
+            Source::Snapshot(snapshot) => Ok(snapshot
+                .layout()
+                .min_scratch()
+                .next_multiple_of(SandboxMemoryLayout::host_page_size())),
+            Source::GuestBinary(_) => SandboxMemoryLayout::min_scratch_size_for(&self.cfg),
+        }
     }
 
     /// Chooses how snapshot restore clears scratch to zero.
@@ -367,6 +393,9 @@ impl SandboxBuilder {
     }
 
     /// Replace all guest-to-host queue settings, applying [`QueueConfig`] normalization.
+    ///
+    /// The pool is carved out of scratch, so a larger pool raises the minimum
+    /// [`scratch_size`](Self::scratch_size). See [`Self::min_scratch_size`].
     pub fn guest_to_host_queue(mut self, config: QueueConfig) -> Self {
         self.cfg.set_g2h_queue_size(config.queue_size);
         self.cfg.set_g2h_buffer_size(config.buffer_size);
@@ -386,6 +415,9 @@ impl SandboxBuilder {
     }
 
     /// Replace all host-to-guest queue settings, applying [`QueueConfig`] normalization.
+    ///
+    /// The pool is carved out of scratch, so a larger pool raises the minimum
+    /// [`scratch_size`](Self::scratch_size). See [`Self::min_scratch_size`].
     pub fn host_to_guest_queue(mut self, config: QueueConfig) -> Self {
         self.cfg.set_h2g_queue_size(config.queue_size);
         self.cfg.set_h2g_buffer_size(config.buffer_size);
@@ -439,6 +471,9 @@ impl SandboxBuilder {
     /// Set the guest-to-host pool size in guest pages.
     ///
     /// The configured value is raised to the minimum transport capacity.
+    ///
+    /// The pool is carved out of scratch, so a larger pool raises the minimum
+    /// [`scratch_size`](Self::scratch_size). See [`Self::min_scratch_size`].
     pub fn guest_to_host_pool_pages(mut self, pages: usize) -> Self {
         self.cfg.set_g2h_pool_pages(pages);
         self
@@ -447,6 +482,9 @@ impl SandboxBuilder {
     /// Set the host-to-guest pool size in guest pages.
     ///
     /// The configured value is raised to the minimum transport capacity.
+    ///
+    /// The pool is carved out of scratch, so a larger pool raises the minimum
+    /// [`scratch_size`](Self::scratch_size). See [`Self::min_scratch_size`].
     pub fn host_to_guest_pool_pages(mut self, pages: usize) -> Self {
         self.cfg.set_h2g_pool_pages(pages);
         self
@@ -536,6 +574,8 @@ mod tests {
     use tracing_core::LevelFilter;
 
     use super::{QueueConfig, SandboxBuilder};
+    use crate::HyperlightError;
+    use crate::mem::layout::SandboxMemoryLayout;
 
     #[test]
     fn configuration_defaults_are_exposed() {
@@ -747,6 +787,40 @@ mod tests {
         assert_eq!(builder.cfg.get_h2g_buffer_size(), 3 * PAGE_SIZE + 1);
         assert_eq!(builder.cfg.get_g2h_pool_pages(), 3);
         assert_eq!(builder.cfg.get_h2g_pool_pages(), 4);
+    }
+
+    #[test]
+    fn min_scratch_size_grows_with_queue_pools() {
+        let default_min = SandboxBuilder::from_bytes([]).min_scratch_size().unwrap();
+        assert!(default_min <= SandboxBuilder::DEFAULT_SCRATCH_SIZE);
+
+        let builder = SandboxBuilder::from_file(simple_guest_as_string().unwrap())
+            .guest_to_host_queue(QueueConfig {
+                queue_size: 256,
+                buffer_size: 1 << 20,
+                pool_pages: (256 << 20) / PAGE_SIZE,
+            });
+        let min = builder.min_scratch_size().unwrap();
+        assert!(min > 256 << 20);
+
+        let page = SandboxMemoryLayout::host_page_size();
+        match builder.scratch_size(min - page).build() {
+            Err(HyperlightError::MemoryRequestTooSmall(_, reported)) => assert_eq!(reported, min),
+            Err(error) => panic!("unexpected error: {error:?}"),
+            Ok(_) => panic!("scratch below the minimum was accepted"),
+        }
+    }
+
+    #[test]
+    fn min_scratch_size_reports_invalid_queue() {
+        let error = SandboxBuilder::from_bytes([])
+            .host_to_guest_pool_pages(usize::MAX)
+            .min_scratch_size()
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("invalid host-to-guest queue"),
+            "{error}"
+        );
     }
 
     #[test]

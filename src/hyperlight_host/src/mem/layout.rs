@@ -125,19 +125,10 @@ impl SandboxMemoryLayout {
                 "scratch size {scratch_size} must be a multiple of {PAGE_SIZE}"
             ));
         }
-        let g2h_queue_size = cfg.get_g2h_queue_size();
-        let h2g_queue_size = cfg.get_h2g_queue_size();
         let g2h_buffer_size = cfg.get_g2h_buffer_size();
         let h2g_buffer_size = cfg.get_h2g_buffer_size();
-        let g2h_pool_pages = cfg.get_g2h_pool_pages();
-        let h2g_pool_pages = cfg.get_h2g_pool_pages();
 
-        let g2h_dims = QueueDims::new(g2h_queue_size, g2h_pool_pages)
-            .ok_or(MemoryRequestTooSmall(scratch_size, usize::MAX))?;
-        let h2g_dims = QueueDims::new(h2g_queue_size, h2g_pool_pages)
-            .ok_or(MemoryRequestTooSmall(scratch_size, usize::MAX))?;
-        let transport_arena = Self::transport_arena_for(g2h_dims, h2g_dims)
-            .ok_or(MemoryRequestTooSmall(scratch_size, usize::MAX))?;
+        let (g2h_dims, h2g_dims, transport_arena) = Self::transport_for(&cfg)?;
         let min_scratch_size = Self::min_scratch_for(&transport_arena);
         if scratch_size < min_scratch_size {
             return Err(MemoryRequestTooSmall(
@@ -158,6 +149,50 @@ impl SandboxMemoryLayout {
         };
         ret.get_memory_size()?;
         Ok(ret)
+    }
+
+    /// Smallest scratch size, in host pages, that holds the transport arena
+    /// `cfg` asks for. Page tables need more, depending on the guest's mappings.
+    #[allow(deprecated)]
+    pub(crate) fn min_scratch_size_for(cfg: &SandboxConfiguration) -> Result<usize> {
+        let (_, _, transport_arena) = Self::transport_for(cfg)?;
+        let min = Self::min_scratch_for(&transport_arena);
+        min.checked_next_multiple_of(Self::host_page_size())
+            .ok_or_else(|| new_error!("minimum scratch size {min} overflows"))
+    }
+
+    /// Validate both queues' dimensions and place their transport arena.
+    #[allow(deprecated)]
+    fn transport_for(cfg: &SandboxConfiguration) -> Result<(QueueDims, QueueDims, TransportArena)> {
+        let queue_dims = |name: &str, queue_size: usize, pool_pages: usize| {
+            QueueDims::new(queue_size, pool_pages).ok_or_else(|| {
+                if pool_pages.checked_mul(PAGE_SIZE).is_none() {
+                    new_error!(
+                        "invalid {name} queue: a pool of {pool_pages} pages of {PAGE_SIZE} bytes \
+                         overflows the address space"
+                    )
+                } else {
+                    new_error!(
+                        "invalid {name} queue: {queue_size} descriptors with a pool of \
+                         {pool_pages} pages cannot be laid out"
+                    )
+                }
+            })
+        };
+        let g2h_pool_pages = cfg.get_g2h_pool_pages();
+        let h2g_pool_pages = cfg.get_h2g_pool_pages();
+        let g2h_dims = queue_dims("guest-to-host", cfg.get_g2h_queue_size(), g2h_pool_pages)?;
+        let h2g_dims = queue_dims("host-to-guest", cfg.get_h2g_queue_size(), h2g_pool_pages)?;
+
+        let transport_arena = Self::transport_arena_for(g2h_dims, h2g_dims).ok_or_else(|| {
+            new_error!(
+                "the guest-to-host pool of {g2h_pool_pages} pages and the host-to-guest pool of \
+                 {h2g_pool_pages} pages do not fit below guest address {:#x}, where the \
+                 transport queues end",
+                hyperlight_common::layout::scratch_transport_end_gpa()
+            )
+        })?;
+        Ok((g2h_dims, h2g_dims, transport_arena))
     }
 
     /// Granularity the host maps scratch in: host pages, which can be
@@ -525,9 +560,62 @@ mod tests {
             cfg.set_g2h_pool_pages(g2h_pages);
             cfg.set_h2g_pool_pages(h2g_pages);
 
-            let layout = SandboxMemoryLayout::new(cfg, 4096);
-            assert!(matches!(layout, Err(MemoryRequestTooSmall(_, usize::MAX))));
+            let error = SandboxMemoryLayout::new(cfg, 4096).unwrap_err();
+            let message = error.to_string();
+            assert!(
+                !matches!(error, MemoryRequestTooSmall(..)) && message.contains("pool of"),
+                "{message}"
+            );
         }
+    }
+
+    #[test]
+    fn invalid_queue_dims_name_the_queue() {
+        let mut cfg = SandboxConfiguration::default();
+        cfg.set_g2h_pool_pages(usize::MAX);
+        let message = SandboxMemoryLayout::new(cfg, 4096).unwrap_err().to_string();
+        assert!(message.contains("invalid guest-to-host queue"), "{message}");
+
+        let mut cfg = SandboxConfiguration::default();
+        cfg.set_h2g_pool_pages(usize::MAX);
+        let message = SandboxMemoryLayout::new(cfg, 4096).unwrap_err().to_string();
+        assert!(message.contains("invalid host-to-guest queue"), "{message}");
+
+        let mut cfg = SandboxConfiguration::default();
+        cfg.set_g2h_pool_pages(usize::MAX / PAGE_SIZE);
+        let message = SandboxMemoryLayout::new(cfg, 4096).unwrap_err().to_string();
+        assert!(message.contains("do not fit"), "{message}");
+
+        let mut cfg = SandboxConfiguration::default();
+        cfg.set_g2h_pool_pages(usize::MAX);
+        assert!(SandboxMemoryLayout::min_scratch_size_for(&cfg).is_err());
+    }
+
+    #[test]
+    fn min_scratch_size_for_matches_layout_minimum() {
+        let mut cfg = SandboxConfiguration::default();
+        cfg.set_g2h_queue_size(256);
+        cfg.set_g2h_buffer_size(1 << 20);
+        cfg.set_g2h_pool_pages((256 << 20) / PAGE_SIZE);
+
+        let minimum = SandboxMemoryLayout::min_scratch_size_for(&cfg).unwrap();
+        assert!(minimum > 256 << 20);
+        assert!(minimum.is_multiple_of(SandboxMemoryLayout::host_page_size()));
+
+        cfg.set_scratch_size(minimum - SandboxMemoryLayout::host_page_size());
+        assert!(matches!(
+            SandboxMemoryLayout::new(cfg, 4096),
+            Err(MemoryRequestTooSmall(_, min)) if min == minimum
+        ));
+
+        cfg.set_scratch_size(minimum);
+        let layout = SandboxMemoryLayout::new(cfg, 4096).unwrap();
+        assert_eq!(
+            layout
+                .min_scratch()
+                .next_multiple_of(SandboxMemoryLayout::host_page_size()),
+            minimum
+        );
     }
 
     #[test]

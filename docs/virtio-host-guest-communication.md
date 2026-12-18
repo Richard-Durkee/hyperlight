@@ -125,7 +125,10 @@ let sandbox = SandboxBuilder::from_file("guest.bin")
 ```
 
 Both APIs use the same normalization. Larger queues or pools may need more
-scratch memory. Snapshot restores use the saved transport layout.
+scratch memory, since both pools are carved out of scratch.
+`SandboxBuilder::min_scratch_size` reports the smallest scratch the queue
+settings allow, before page tables and the guest heap and stack. Snapshot
+restores use the saved transport layout.
 
 ### Capacity and latency
 
